@@ -46,7 +46,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from providers import build_providers, route_provider
-from providers.base import describe_net_exc
+from providers.base import (describe_net_exc, stream_with_net_retry,
+                            call_with_net_retry)
 from anthropic_api import (anthropic_to_openai, openai_to_anthropic,
                            openai_stream_to_anthropic, aggregate_stream)
 from auto_router import (auto_chat, auto_stream, AutoExhausted,
@@ -411,7 +412,8 @@ async def chat_completions(request: Request):
 
     async def run_non_stream():
         try:
-            return JSONResponse(await provider.chat(body))
+            return JSONResponse(await call_with_net_retry(
+                provider.name, lambda: provider.chat(body)))
         except Exception as e:
             logger.exception("provider %s 非流式失败", provider.name)
             msg = describe_net_exc(e, provider.name)[:300]
@@ -423,7 +425,10 @@ async def chat_completions(request: Request):
 
     async def run_stream():
         try:
-            async for chunk_dict in provider.stream(body):
+            # ★ 2026-11-12: 上游在「一个响应头都没给」之前就掐断连接属于可重发，
+            #   交给 stream_with_net_retry 兜（已吐过内容则原样上抛，不会重复输出）。
+            async for chunk_dict in stream_with_net_retry(
+                    provider.name, lambda: provider.stream(body)):
                 yield "data: " + json.dumps(chunk_dict, ensure_ascii=False) + "\n\n"
         except Exception as e:
             logger.exception("provider %s 流式失败", provider.name)
@@ -498,7 +503,9 @@ async def anthropic_messages(request: Request):
 
     async def run_anthropic_stream():
         try:
-            async for sse in openai_stream_to_anthropic(provider.stream(oa_body), model):
+            async for sse in openai_stream_to_anthropic(
+                    stream_with_net_retry(provider.name,
+                                          lambda: provider.stream(oa_body)), model):
                 yield sse
         except Exception as e:
             logger.exception("anthropic 流式失败")
@@ -516,7 +523,8 @@ async def anthropic_messages(request: Request):
 
     # 非流式: 走流式通道聚合 (规避 trae 上游非流式挂起问题)
     try:
-        oa_resp = await aggregate_stream(provider.stream(oa_body))
+        oa_resp = await call_with_net_retry(
+            provider.name, lambda: aggregate_stream(provider.stream(oa_body)))
         oa_resp["model"] = model
     except Exception as e:
         logger.exception("anthropic 非流式失败")
@@ -526,6 +534,10 @@ async def anthropic_messages(request: Request):
                        "message": describe_net_exc(e, provider.name)[:300]}},
             status_code=502)
     return openai_to_anthropic(oa_resp, model)
+
+
+# ★ 重载后的异步补刷任务引用（不持有引用会被 GC 提前回收，任务随即消失）
+_RELOAD_REFRESH_TASKS: set = set()
 
 
 @app.post("/v1/admin/reload-providers")
@@ -568,6 +580,22 @@ async def reload_providers(request: Request):
             logger.warning("关闭旧 provider %s 失败（不影响重载）: %s", name, e)
     logger.info("provider 已重新加载: %s -> %s（关闭旧实例 %d 个）",
                 old_keys, list(PROVIDERS.keys()), closed)
+    # ★ P1 (2026-11-02 事故修复): 重建后的实例 _upstream_models / 动态别名是空的，
+    #   而每日自动刷新的间隔是 MODEL_REFRESH_INTERVAL=86400s —— 这中间新实例
+    #   只能用静态 MODEL_ALIASES 归一化；未登记的名字（如 wb-deepseek-v4.1-flash）
+    #   会把本地展示前缀原样发给上游 → 腾讯回
+    #   `HTTP 400 {"code":11102,"msg":"model [...] service info not found"}`。
+    #   实锤：11-02 13:46:22 reload → 15:26 起连续 11102；手动 models/refresh 后
+    #   立即恢复。因此重载后**必须**补刷一次模型目录。
+    #   异步 create_task：登录跟随流程在等这个响应，串行 await 会把它拖到
+    #   数十秒（每个通道都要联网拉目录）；失败也只记日志，绝不影响重载本身。
+    #   与 P3 的磁盘缓存配合：缓存兜住「刷新尚未完成」这段空窗，本刷新兜住时效。
+    if PROVIDERS:
+        task = asyncio.create_task(
+            _refresh_dynamic_models(force=True), name="reload-providers-model-refresh")
+        _RELOAD_REFRESH_TASKS.add(task)
+        task.add_done_callback(_RELOAD_REFRESH_TASKS.discard)
+        logger.info("provider 重载后已排入模型目录补刷（异步，不阻塞本次响应）")
     return {"status": "ok", "providers": list(PROVIDERS.keys()),
             "previous": old_keys, "closed": closed}
 

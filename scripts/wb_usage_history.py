@@ -7,7 +7,8 @@ WorkBuddy 逐笔积分消耗流水查询
   POST https://copilot.tencent.com/billing/meter/get-user-request-usage   逐笔请求流水
   POST https://copilot.tencent.com/billing/meter/get-user-daily-usage     按天汇总
   鉴权: Authorization: Bearer <config 里的 accessToken> + X-User-Id
-  关键: 必须带 X-Enterprise-Id 头 (个人账号传自己的 userId 即可, 否则 400 invalid params)
+  关键: 个人账号**不要**带 X-Enterprise-Id（带了 403）；企业账号配置了
+        enterpriseId 时才带。
 
 逐笔返回: {total, data: [{requestId, credit, model, client, requestTime,
                           inputTrunc/input(输入预览), agentPurpose}]}
@@ -119,7 +120,11 @@ def make_headers(acc, domain, product):
         'X-User-Id': acc.get('userId', ''),
         'X-Domain': domain,
         'X-Product': product,
-        'X-Enterprise-Id': acc.get('userId', ''),   # 个人账号也必须带, 传自己的 userId
+        # ★ 2026-12-21：个人账号 token 无 enterprise id，带该头会被上游 403
+        #   {"error":"Token does not contain any enterprise id"}（实测带 403/不带 200）。
+        #   仅当账号显式配置 enterpriseId 时才带。
+        **({'X-Enterprise-Id': acc['enterpriseId']}
+           if str(acc.get('enterpriseId') or '').strip() else {}),
         'User-Agent': UA_WB,
         'Accept-Language': 'zh',
     }

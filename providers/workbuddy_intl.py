@@ -133,6 +133,14 @@ class WorkBuddyIntlProvider(WorkBuddyProvider):
             extra[f"{INTL_PREFIX}{k}"] = v
             extra[f"{INTL_LEGACY_PREFIX}{k}"] = v
         self.aliases.update(extra)
+        # ★ P3 (2026-11-02): 基类 __init__ 已从磁盘缓存恢复 _upstream_models，
+        #   但上面重建 aliases 只保留了国际版静态表 —— 缓存里那些「上游新模型」
+        #   的别名会被冲掉（此时若还没联网刷新，reload 后就会退化成静态表，
+        #   与国内版 11102 同款风险）。这里把缓存/已拉到的模型补回 intl 前缀。
+        for m in self._upstream_models:
+            self.aliases.setdefault(m, m)
+            self.aliases.setdefault(f"{INTL_PREFIX}{m}", m)
+            self.aliases.setdefault(f"{INTL_LEGACY_PREFIX}{m}", m)
 
     # ---------- 账号轮换 ----------
     def _pick_account(self) -> dict:

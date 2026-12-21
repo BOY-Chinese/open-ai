@@ -113,6 +113,64 @@ PLATFORMS = (
 PLATFORM_KEYS = tuple(p['key'] for p in PLATFORMS)
 _BY_KEY = {p['key']: p for p in PLATFORMS}
 
+# ---- 消耗「估算兜底」(2026-11-11) --------------------------------------
+# 上游 Loomy 台账会整段停写再批量补（实测冻结 19 小时），期间看板拿不到消耗。
+# 采集器用「余额下降量」写出一套估算行，platform 记为 loomy_est，与台账
+# (platform=loomy) **并存但独立**。这里负责把估算并回原平台：
+#   ★ 口径：同一 (天, 平台) 取**较大值**，绝不相加 —— 两者覆盖同一段时间，
+#     相加会重复计数；台账补上来后通常更大，自然接管。
+ESTIMATE_PLATFORMS = {'loomy_est': 'loomy'}
+
+
+def _eff_platform(platform):
+    """估算平台折回它代表的台账平台。"""
+    return ESTIMATE_PLATFORMS.get(platform, platform)
+
+
+def _est_platforms_for(platform):
+    """平台过滤时，哪些**估算平台**属于它（platform=None → 全部估算平台）。
+
+    ★ 2026-11-14 修「估算串通道」：按通道查流水时，过滤条件必须同时覆盖
+      该通道的台账平台与它的估算平台。旧实现两条查询各写一遍条件 ——
+      台账那条带 `platform = ?`，估算那条**根本不带过滤**，于是：
+        ① 任何通道（Trae / Qoder / …）都能拿到 Loomy 的「余额折算·估算」明细；
+        ② 反过来「只看 Loomy」时估算又整段消失（今日消耗显示 0）。
+    """
+    return [raw for raw, eff in ESTIMATE_PLATFORMS.items()
+            if platform is None or eff == platform]
+
+
+def _raw_platforms_for(platform):
+    """平台过滤要匹配的**原始 platform 值**（台账 + 本平台的估算平台）。"""
+    return [platform] + _est_platforms_for(platform)
+
+
+def _fold_estimate_daily(rows):
+    """把估算日聚合行并进台账平台，按 (天,平台) 取较大值。
+
+    rows: [{day, platform, credits, count}]；返回同样形状（platform 已折回）。
+    """
+    acc = {}
+    for r in rows:
+        eff = _eff_platform(r['platform'])
+        key = (r['day'], eff)
+        credits = float(r['credits'] or 0)
+        count = int(r['count'] or 0)
+        cur = acc.get(key)
+        if cur is None:
+            acc[key] = {'day': r['day'], 'platform': eff,
+                        'credits': credits, 'count': count}
+        elif credits > cur['credits']:
+            acc[key]['credits'] = credits
+            acc[key]['count'] = count
+    order = {k: i for i, k in enumerate(PLATFORM_KEYS)}
+    out = [{'day': k[0], 'platform': k[1],
+            'platform_label': platform_label(k[1]),
+            'credits': round(v['credits'], 4), 'count': v['count']}
+           for k, v in acc.items()]
+    out.sort(key=lambda r: (r['day'], order.get(_eff_platform(r['platform']), 99)))
+    return out
+
 
 # ==================== 基础工具 ====================
 
@@ -332,8 +390,11 @@ def usage_rows(start=None, end=None, platform=None, uid=None, limit=2000):
                'FROM usage WHERE ts >= ? AND ts <= ?')
         args = [t0, t1]
         if platform:
-            sql += ' AND platform = ?'
-            args.append(platform)
+            # ★ 2026-11-14：过滤时把「本通道的估算行」一并带上（见 _est_platforms_for）。
+            #   旧写法台账带 platform = ?、估算查询不带任何过滤 → 估算串到所有通道。
+            raw = _raw_platforms_for(platform)
+            sql += ' AND platform IN (%s)' % ','.join('?' * len(raw))
+            args.extend(raw)
         if uid:
             sql += ' AND uid LIKE ?'
             args.append(str(uid) + '%')
@@ -342,23 +403,36 @@ def usage_rows(start=None, end=None, platform=None, uid=None, limit=2000):
         rows = _rows(conn, sql, args)
     finally:
         conn.close()
+    # ★ 估算去重口径（2026-11-14 收紧）：只有「同一天 + 同一平台」已有台账明细时
+    #   才不再列估算。旧版按「天」全局去重 —— 别的通道当天有流水，就会把 Loomy
+    #   的估算明细整段挤掉（反之亦然）。
+    ledger_days = {(day_str(r['ts']), _eff_platform(r['platform']))
+                   for r in rows
+                   if r['platform'] == _eff_platform(r['platform'])}
     nm = account_name_map()
     out = []
     for r in rows:
+        plat = _eff_platform(r['platform'])
+        is_est = r['platform'] != plat
+        if is_est and (day_str(r['ts']), plat) in ledger_days:
+            continue
         out.append({
             'day': day_str(r['ts']),
             'ts': r['ts'],
             'time_str': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['ts'])),
-            'platform': r['platform'],
-            'platform_label': platform_label(r['platform']),
+            'platform': plat,
+            'platform_label': platform_label(plat),
             'uid': r['uid'],
-            'account': _label_for(r['platform'], r['uid'], nm),
-            'model': r['model'] or '',
+            'account': _label_for(plat, r['uid'], nm),
+            'model': (r['model'] or '') if not is_est else '（余额折算·估算）',
             'credits': float(r['credits'] or 0),
             'cost_money': float(r['cost_money'] or 0),
             'source': r['source'] or '',
-            'preview': r['preview'] or '',
+            'preview': (r['preview'] or '') if not is_est
+                       else '台账未更新，按余额下降量估算',
+            'estimated': is_est,
         })
+    out.sort(key=lambda r: r['ts'], reverse=True)
     return out
 
 
@@ -380,17 +454,19 @@ def usage_daily(start=None, end=None, platform=None):
                "WHERE ts >= ? AND ts <= ?")
         args = [t0, t1]
         if platform:
-            sql += ' AND platform = ?'
-            args.append(platform)
+            # ★ 2026-11-14：过滤 Loomy 时把 loomy_est 一起统计，否则「只看 Loomy」
+            #   的柱状图会丢掉估算（折叠函数拿不到估算行）。
+            raw = _raw_platforms_for(platform)
+            sql += ' AND platform IN (%s)' % ','.join('?' * len(raw))
+            args.extend(raw)
         sql += ' GROUP BY d, platform ORDER BY d ASC'
         rows = _rows(conn, sql, args)
     finally:
         conn.close()
-    order = {k: i for i, k in enumerate(PLATFORM_KEYS)}
-    rows.sort(key=lambda r: (r['d'], order.get(r['platform'], 99)))
-    return [{'day': r['d'], 'platform': r['platform'],
-             'platform_label': platform_label(r['platform']),
-             'credits': float(r['c'] or 0), 'count': int(r['n'] or 0)} for r in rows]
+    folded = _fold_estimate_daily(
+        [{'day': r['d'], 'platform': r['platform'],
+          'credits': float(r['c'] or 0), 'count': int(r['n'] or 0)} for r in rows])
+    return folded
 
 
 def usage_summary(start=None, end=None, platform=None):
@@ -410,30 +486,79 @@ def usage_summary(start=None, end=None, platform=None):
     where = 'WHERE ts >= ? AND ts <= ?'
     args = [t0, t1]
     if platform:
-        where += ' AND platform = ?'
-        args.append(platform)
+        # ★ 2026-11-14：同 usage_rows/usage_daily —— 过滤条件覆盖本平台的估算平台。
+        raw = _raw_platforms_for(platform)
+        where += ' AND platform IN (%s)' % ','.join('?' * len(raw))
+        args.extend(raw)
+    # 分模型统计只看**台账**行：估算行(platform=loomy_est)由下面的 extra 行
+    # 统一折算成「（余额折算·估算）」，若也参与 GROUP BY 会与 extra 重复计数
+    # （旧版实锤：loomy_est 的空模型名行 + loomy 的估算是同一笔钱，被算了两次）。
+    _est_keys = list(ESTIMATE_PLATFORMS.keys())
+    by_m_where = where
+    by_m_args = list(args)
+    if _est_keys:
+        by_m_where += ' AND platform NOT IN (%s)' % ','.join('?' * len(_est_keys))
+        by_m_args.extend(_est_keys)
     try:
         by_p = _rows(conn, f'SELECT platform, COALESCE(SUM(credits),0) c, COUNT(*) n '
                            f'FROM usage {where} GROUP BY platform', args)
         by_m = _rows(conn, f'SELECT platform, model, COALESCE(SUM(credits),0) c, COUNT(*) n '
-                           f'FROM usage {where} GROUP BY platform, model ORDER BY c DESC', args)
+                           f'FROM usage {by_m_where} '
+                           f'GROUP BY platform, model ORDER BY c DESC', by_m_args)
+        # ★ 估算兜底：按天折叠后汇总（与柱状图同口径），避免「总和与柱子对不上」
+        daily = _rows(conn,
+                      f"SELECT date(ts,'unixepoch','localtime') d, platform, "
+                      f"COALESCE(SUM(credits),0) c, COUNT(*) n FROM usage {where} "
+                      f"GROUP BY d, platform", args)
     finally:
         conn.close()
+
+    # 台账是按平台的原始和；估算按 (天,平台) 取较大者后并入对应台账平台。
+    # ★ 估算平台(loomy_est)不是真实通道：不并入 ledger，否则 by_platform 会
+    #   多出一行 platform="loomy_est"（label 也是裸 key），前端图例直接露馅。
+    ledger = {}
+    for r in by_p:
+        plat = r['platform']
+        if plat in ESTIMATE_PLATFORMS:
+            continue
+        ledger[plat] = (float(r['c'] or 0), int(r['n'] or 0))
+    folded = _fold_estimate_daily(
+        [{'day': r['d'], 'platform': r['platform'],
+          'credits': float(r['c'] or 0), 'count': int(r['n'] or 0)} for r in daily])
+    totals, counts = {}, {}
+    for r in folded:
+        plat = r['platform']
+        totals[plat] = totals.get(plat, 0.0) + float(r['credits'] or 0)
+        counts[plat] = counts.get(plat, 0) + int(r['count'] or 0)
+    # 估算比台账多出来的部分：挂成一条「余额折算·估算」的模型行，
+    # 保证 by_model 之和与 total 一致（否则前端分项加起来对不上总数）。
+    extra = {}
+    for plat, tot in totals.items():
+        diff = round(tot - ledger.get(plat, (0.0, 0))[0], 4)
+        if diff > 0:
+            extra[plat] = diff
     order = {k: i for i, k in enumerate(PLATFORM_KEYS)}
-    by_p.sort(key=lambda r: order.get(r['platform'], 99))
+    plat_keys = sorted(set(ledger) | set(totals),
+                       key=lambda k: order.get(k, 99))
+    by_p_out = [{'platform': plat, 'platform_label': platform_label(plat),
+                 'credits': round(totals.get(plat, 0.0), 4),
+                 'count': counts.get(plat, 0)}
+                for plat in plat_keys]
+    by_m_out = [{'platform': r['platform'],
+                 'platform_label': platform_label(r['platform']),
+                 'model': r['model'] or '',
+                 'credits': round(float(r['c'] or 0), 4),
+                 'count': int(r['n'] or 0)} for r in by_m]
+    for plat, diff in sorted(extra.items(), key=lambda kv: order.get(kv[0], 99)):
+        by_m_out.append({'platform': plat, 'platform_label': platform_label(plat),
+                         'model': '（余额折算·估算）',
+                         'credits': round(diff, 4), 'count': 0})
     return {
         'start_day': start_day, 'end_day': end_day,
-        'total': round(sum(float(r['c'] or 0) for r in by_p), 4),
-        'total_count': sum(int(r['n'] or 0) for r in by_p),
-        'by_platform': [{'platform': r['platform'],
-                         'platform_label': platform_label(r['platform']),
-                         'credits': round(float(r['c'] or 0), 4),
-                         'count': int(r['n'] or 0)} for r in by_p],
-        'by_model': [{'platform': r['platform'],
-                      'platform_label': platform_label(r['platform']),
-                      'model': r['model'] or '',
-                      'credits': round(float(r['c'] or 0), 4),
-                      'count': int(r['n'] or 0)} for r in by_m],
+        'total': round(sum(totals.values()), 4),
+        'total_count': sum(counts.values()),
+        'by_platform': by_p_out,
+        'by_model': by_m_out,
     }
 
 

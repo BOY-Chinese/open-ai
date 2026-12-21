@@ -1241,6 +1241,15 @@ class CodeArtsProvider(Provider):
 
     CATALOG_TTL = 3600
 
+    # ★ 2026-11-02「模型未注册」自愈重试（master 报障：ca-DeepSeek-V4.1-Flash-1017
+    #   经常报 InferHub.002002009.404，且**立刻整轮失败**）。
+    #   根因不是模型下线：`_models` 在 provider 重建（reload/重启）后只有种子表，
+    #   而 1017 这类新模型不在种子里 → `model_key()` 把**展示名原样**发给上游 →
+    #   上游回 404。等目录同步完成就恢复正常，所以表现为「偶发、越靠近登录/reload
+    #   越容易撞」。这里先刷一次目录拿到真 model_id 再重试，多数情况第一次就能救回。
+    MODEL_NOT_REG_MAX_RETRY = 2
+    MODEL_NOT_REG_BACKOFF = (1.0, 3.0)   # 第 1、2 次重试前的等待（秒）
+
     def __init__(self, cfg: dict):
         self.cfg = cfg or {}
         self.accounts = list(self.cfg.get("accounts") or [])
@@ -1647,6 +1656,13 @@ class CodeArtsProvider(Provider):
             if status in (401, 403):
                 self._health.mark_invalid(account.get("uid"),
                                           reason=f"chat 被拒 HTTP {status}")
+            # ★ 2026-11-02：「模型未注册」也可能以 **HTTP 404** 返回（并非
+            #   只在 SSE 里塞错误码）。此前它走下面的通用分支变成
+            #   `codearts 上游 HTTP 404: ...` → 客户端归类为不可重试错误，
+            #   整轮立刻失败。转成 ModelNotRegistered 后由 _events 统一自愈重试。
+            if status == 404 and ("002002009" in detail
+                                  or "not registered" in detail.lower()):
+                raise ModelNotRegistered(f"HTTP {status} {detail}")
             raise RuntimeError(f"codearts 上游 HTTP {status}: {detail}")
 
     async def _events(self, body: dict, account: dict, model: str):
@@ -1654,8 +1670,12 @@ class CodeArtsProvider(Provider):
 
         福利头**只在目录明确标记 benefit 时才带**（见 is_benefit_model）；
         不再按上游 404 反推（那其实是「model 名不对」，2026-10-23 实测更正）。
+
+        ★ 2026-11-02：`ModelNotRegistered` 不再**立刻**打死整轮 —— 见
+        `_resync_catalog_for_model()`，先刷目录拿真 model_id 再重试。
         """
-        for attempt in (1,):
+        retry = 0
+        while True:
             benefit = self.benefit_auto_claim and self.is_benefit_model(model)
             resp, _chat_id = await self._open_stream(body, account, model,
                                                     force_benefit=benefit)
@@ -1675,9 +1695,20 @@ class CodeArtsProvider(Provider):
                 #   而不是内部 model_id（DeepSeek-V4.1-Flash → deepseek-v4.1-flash）。
                 #   老实现据此把模型学成福利模型、补头重试，于是每次都被 4004.200
                 #   挡住，用户侧看到的就是「这个模型一直繁忙」。
+                #
+                # ★ 2026-11-02：但「名字不认」的**最常见成因是目录还没就绪**
+                #   （reload/重启后 _models 只有种子表，新模型不在其中）。
+                #   这种情况刷一次目录即可自愈，不该让整轮对话失败。
+                key_before = self.model_key(model)
+                if retry < self.MODEL_NOT_REG_MAX_RETRY:
+                    retry += 1
+                    await self._resync_catalog_for_model(model, key_before, retry)
+                    continue
                 raise RuntimeError(
-                    f"模型 {model} 未注册（上游内部名 {self.model_key(model)}）：{e}。"
-                    f"该模型可能已下线/改名，请在账号管理页点「刷新」重新拉模型目录") from e
+                    f"模型 {model} 未注册（上游内部名 {key_before}）：{e}。"
+                    f"已自动刷新模型目录并重试 {retry} 次仍未成功；"
+                    f"该模型可能已下线/改名，请在账号管理页点「刷新」重新拉模型目录。"
+                    f"（按上游暂不可用处理，客户端可退避重试：HTTP 503）") from e
             except BenefitUnavailable as e:
                 try:
                     await resp.aclose()
@@ -1704,6 +1735,37 @@ class CodeArtsProvider(Provider):
                     await resp.aclose()
                 except Exception:  # noqa: BLE001
                     pass
+
+    async def _resync_catalog_for_model(self, model: str, key_before: str,
+                                        retry_no: int) -> None:
+        """模型 404 后：先刷新目录（拿真 model_id），再等一小会儿让调用方重试。
+
+        为什么要刷目录（2026-11-02 实测）：`sync_models()` 从上游
+        `/v1/model/builtin` 拉到的每条都带 `model_id`（内部名），`model_key()`
+        用它发请求；而种子表 `SEED_MODEL_KEYS` 只有 9 个老模型，
+        新模型（如 DeepSeek-V4.1-Flash-1017）**不在其中** → 目录为空时
+        `model_key()` 只能把展示名原样返回 → 上游 404。
+        """
+        delay = self.MODEL_NOT_REG_BACKOFF[
+            min(retry_no - 1, len(self.MODEL_NOT_REG_BACKOFF) - 1)]
+        refreshed = False
+        try:
+            refreshed = await self.sync_models(force=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("codearts 模型未注册重试：目录刷新失败（仍将重试）: %s", e)
+        key_after = self.model_key(model)
+        if refreshed and key_after != key_before:
+            logger.warning(
+                "codearts 模型 %r 未注册（内部名 %r）；目录已刷新，内部名变为 %r —— "
+                "%.1f 秒后重试（第 %d/%d 次）",
+                model, key_before, key_after, delay, retry_no,
+                self.MODEL_NOT_REG_MAX_RETRY)
+        else:
+            logger.warning(
+                "codearts 模型 %r 未注册且刷新未带来新内部名（仍为 %r）—— "
+                "%.1f 秒后原地重试（第 %d/%d 次）；常见于 reload/重启后目录尚未就绪",
+                model, key_after, delay, retry_no, self.MODEL_NOT_REG_MAX_RETRY)
+        await asyncio.sleep(delay)
 
     async def _prepare(self, body: dict) -> tuple:
         model_raw = str(body.get("model") or self.default_model)

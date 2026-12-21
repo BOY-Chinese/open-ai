@@ -1,8 +1,14 @@
 # -*- coding: utf-8 -*-
 """Provider 抽象基类: 所有逆向模型提供商实现此接口, 注册后即可统一对外服务"""
+import asyncio
+import logging
+import os
 import threading
+import time
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator
+
+_net_retry_logger = logging.getLogger("openapi.net_retry")
 
 
 class AccountHealth:
@@ -271,3 +277,153 @@ def describe_net_exc(e: BaseException, prefix: str = "") -> str:
     else:
         body = detail or cls
     return f"{prefix}: {body}" if prefix else body
+
+
+# =====================================================================
+# 上游「响应前就断开」的安全重试（2026-11-12 增补）
+# =====================================================================
+# 背景（2026-11-12 17:41–17:44 实录）：workbuddy 通道连续 3 次把整轮 agent
+# turn 打死，客户端只看到
+#   workbuddy: 上游未按 HTTP 协议收尾就断开
+#   [httpx.RemoteProtocolError: Server disconnected without sending a response.]
+# 抓时间线：三次 step 的空等时长分别是 124s / 24.8s / 16.6s，而同一通道正常
+# 一步只要 3–6s；同期的 /v3/config（同 token、同主机）200 OK，请求体被拒时
+# 上游会回 400/429 带业务码（11128/6004/6020）。也就是说：
+#   **上游收下请求、排队/卡了一段，然后直接关 TCP，一个响应头都不给。**
+# 而 httpx/httpcore 只在「TCP 连接建立失败」时自动重连（AsyncHTTPTransport
+# 的 retries=2），协议层 EOF 一律不重试 —— 于是网关原样上抛，一次瞬断就报废
+# 一整轮对话（用户只能手打「继续」）。
+#
+# 这类失败发生在**发出请求之后、还没收到第一块数据之前**：此时一个字节都还
+# 没流给客户端，重发整单在语义上完全安全（不会重复输出、不会打乱工具调用）。
+# 因此这里只在「本次尝试 yield 了 0 个 chunk」时才允许重试；一旦有内容吐出去
+# 过，立刻原样抛给调用方（半截流不能重来，见 workbuddy._chat_events 的注释）。
+#
+# 可用环境变量微调：OPENAPI_NET_RETRY_ATTEMPTS（总次数，默认 3）、
+# OPENAPI_NET_RETRY_DELAYS（逗号分隔秒数，默认 0,1.5,4）。
+try:
+    _NET_RETRY_ATTEMPTS = max(1, int(os.environ.get("OPENAPI_NET_RETRY_ATTEMPTS", "3")))
+except ValueError:
+    _NET_RETRY_ATTEMPTS = 3
+try:
+    _NET_RETRY_DELAYS = tuple(
+        float(x) for x in os.environ.get("OPENAPI_NET_RETRY_DELAYS", "0,1.5,4").split(",")
+        if x.strip() != "")
+except ValueError:
+    _NET_RETRY_DELAYS = (0.0, 1.5, 4.0)
+if not _NET_RETRY_DELAYS:
+    _NET_RETRY_DELAYS = (0.0,)
+
+try:  # httpx 是硬依赖，但基类要保持「缺依赖也不炸」的习惯
+    import httpx as _httpx
+
+    _NET_RETRYABLE_EXC: tuple = (
+        _httpx.RemoteProtocolError,   # 上游一个响应头都不给就断开（本文件的主角）
+        _httpx.ReadError,             # 传输中途被 RST / 对端关闭
+        _httpx.WriteError,            # 请求体还没写完就断了
+        _httpx.ConnectError,          # 建连失败（DNS/TCP）
+        _httpx.ReadTimeout,           # 迟迟等不到数据
+        _httpx.ConnectTimeout,
+        _httpx.WriteTimeout,
+        _httpx.PoolTimeout,
+    )
+except Exception:  # noqa: BLE001
+    _NET_RETRYABLE_EXC = ()
+
+
+def is_prestart_net_error(e: BaseException) -> bool:
+    """是否属于「上游在给出响应之前就断开」这类**可安全重发**的连接级错误。
+
+    只认网络层异常白名单：LocalProtocolError（我们自己的协议错误）、
+    业务错误、RuntimeError（已带文案的上游语义错误）都不在内。
+    """
+    return bool(_NET_RETRYABLE_EXC) and isinstance(e, _NET_RETRYABLE_EXC)
+
+
+def _retry_delay(attempt: int) -> float:
+    """第 attempt 次尝试（1 起）失败后要等多久。"""
+    if not _NET_RETRY_DELAYS:
+        return 0.0
+    return _NET_RETRY_DELAYS[min(attempt - 1, len(_NET_RETRY_DELAYS) - 1)]
+
+
+async def _close_quietly(agen) -> None:
+    aclose = getattr(agen, "aclose", None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:  # noqa: BLE001 — 关流失败不影响后面的重试
+        pass
+
+
+async def stream_with_net_retry(name: str, make_stream,
+                                logger: logging.Logger | None = None):
+    """包住 provider.stream()：未输出任何内容前遇到连接级断开就重试。
+
+    :param name: 通道名（日志/报错文案用）
+    :param make_stream: 无参工厂，返回新的异步生成器（每次重试必须新建，
+                         否则会复用一个已死的生成器对象）
+    :param logger: 可选 logger，默认 openapi.net_retry
+
+    ★ 重试时用的是**新连接**：httpcore 在协议错误后会把该连接从池里摘掉，
+      所以下一轮必然重新建连 —— 这正是我们要的（排除复用陈旧 keep-alive）。
+    """
+    log = logger or _net_retry_logger
+    attempts = _NET_RETRY_ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        agen = make_stream()
+        yielded = 0
+        started = time.monotonic()
+        try:
+            while True:
+                try:
+                    item = await agen.__anext__()
+                except StopAsyncIteration:
+                    return
+                yielded += 1
+                yield item
+        except Exception as e:  # noqa: BLE001 — 分类后再决定重试/上抛
+            elapsed = time.monotonic() - started
+            if yielded == 0 and is_prestart_net_error(e) and attempt < attempts:
+                delay = _retry_delay(attempt)
+                log.warning(
+                    "%s 上游在响应前断开: 第 %d/%d 次尝试, 空等 %.1f 秒后收到 EOF "
+                    "(%s) —— %.1f 秒后换新连接重试",
+                    name, attempt, attempts, elapsed, type(e).__name__, delay)
+                await _close_quietly(agen)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+            if attempt > 1 and yielded == 0 and is_prestart_net_error(e):
+                # 重试次数用尽：把「试过了几次」写进客户端能看到的那句话里
+                raise RuntimeError(
+                    f"{describe_net_exc(e)} (已自动重试 {attempt - 1} 次仍失败)") from e
+            raise
+
+
+async def call_with_net_retry(name: str, make_response,
+                              logger: logging.Logger | None = None):
+    """非流式路径的同款重试（请求还没拿到任何结果，重发同样安全）。"""
+    log = logger or _net_retry_logger
+    attempts = _NET_RETRY_ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        started = time.monotonic()
+        try:
+            return await make_response()
+        except Exception as e:  # noqa: BLE001
+            elapsed = time.monotonic() - started
+            if is_prestart_net_error(e) and attempt < attempts:
+                delay = _retry_delay(attempt)
+                log.warning(
+                    "%s 上游在响应前断开(非流式): 第 %d/%d 次尝试, 空等 %.1f 秒后收到 EOF "
+                    "(%s) —— %.1f 秒后重试",
+                    name, attempt, attempts, elapsed, type(e).__name__, delay)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+            if attempt > 1 and is_prestart_net_error(e):
+                raise RuntimeError(
+                    f"{describe_net_exc(e)} (已自动重试 {attempt - 1} 次仍失败)") from e
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover

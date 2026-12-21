@@ -1308,3 +1308,25 @@ master 明确指示：**推出 v3.4.1 小版本**。上一版 **v3.4 的资产�
 - **生效**：采集器/签到是每轮新进程，覆盖即生效；**admin_api 是常驻代码，必须重启网关**；
   portable 的 gateway/task 内嵌代码，**必须重打安装包**。
 - **版本**：仍为 `dev-v4.0` / `portable-v4.0`（v4.0 补丁 B）。
+
+## v4.1 三端同步（2026-12-21）
+
+- **来源**：`D:\app\dsh_plugin\open-ai` @ `0516e72`，`APP_VERSION='local-v4.1'`。
+- **本仓版本**：`dev-v4.1`（`UPDATE_CHANNEL='dev'`）。
+- **同步范围**：v4.1 的 A–E 五点（见 `open-ai三端同步文件夹/v4.1同步.md`）：
+  - A workbuddy 11102 模型不可用（重载补刷 / 剥前缀 / 目录缓存）
+  - B CodeArts 模型未注册先刷目录再重试
+  - C Loomy 看板不显示积分消耗（小页多档采样 + 余额估算兜底）
+  - D 上游「响应头前掐断」自动重试
+  - E Loomy 估算消耗不串通道、不重复计数
+- **追加**：workbuddy 积分消耗不显示修复 —— 个人账号 token 无 enterprise id，
+  `X-Enterprise-Id` 恒带 `<userId>` 会被上游 403（`Token does not contain any enterprise id`），
+  导致采集整条失败、数据库停在旧日期。改为仅账号显式配置 `enterpriseId` 时才带该头。
+  涉及 `scripts/usage_collector.py`、`scripts/wb_usage_history.py`、`tests/test_usage_collector.py`。
+- **同步文件**（16 个）：main.py、providers/{base,codearts,workbuddy,workbuddy_intl}.py、
+  scripts/{credits_api,loomy_client,usage_collector,wb_usage_history}.py、
+  6 个新增测试 + 2 个既有测试更新。
+- **保留本仓发布版适配**：workbuddy.py 的 `_REJECT_LOG` 用 `try/except` 取 `_ap.LOGS_DIR`；
+  usage_collector.py 的 root 用 `app_paths.ROOT`（打包态 __file__ 不可信）。
+- **无新增运行时模块、无前端改动、无打包白名单变更、无需改 config.json**。
+- **需重启网关**（credits_api / admin_api 常驻）。

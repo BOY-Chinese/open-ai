@@ -1378,13 +1378,25 @@ class CodeArtsBenefitLearnTest(unittest.TestCase):
         老实现据此把模型学成福利模型、补 `maas_type: benefit` 重试，于是每次都撞
         `4004.200 benefit not found`，界面上就是「这个模型一直繁忙」。实测真正的
         原因是发了展示名而不是内部 model_id（DeepSeek-V4.1-Flash 要发
-        deepseek-v4.1-flash）。所以现在：不补头、不学习，直接把原因说清楚。
+        deepseek-v4.1-flash）。
+
+        ★ 2026-11-02 补：「不补福利头」这条不变，但也**不该一次就打死整轮** ——
+        最常见的成因是 provider 重建后目录还没就绪，刷一次目录即可自愈。
+        所以现在的行为是「刷新目录 + 重试」，用尽后才报错
+        （新增用例见 tests/test_codearts_model_not_registered_retry.py）。
         """
         prov = _providers()["codearts"]
         prov._benefit_models.clear()
-        used, res, err = self._events(prov, "GLM-5.3", ["notreg", "ok"])
-        self.assertIsNotNone(err, "未注册就该直接报错，不该悄悄补头重试")
-        self.assertEqual(used, [False], "只发一次，不许补福利头重试")
+        prov.MODEL_NOT_REG_BACKOFF = (0, 0)      # 测试不真等
+
+        async def fake_sync(force=False):
+            return False                          # 目录刷不出来（最坏情况）
+
+        prov.sync_models = fake_sync
+        used, res, err = self._events(prov, "GLM-5.3", ["notreg"])
+        self.assertIsNotNone(err, "目录刷不出来、重试用尽后必须报错")
+        self.assertEqual(used, [False] * (1 + prov.MODEL_NOT_REG_MAX_RETRY),
+                         "只允许「刷新目录后重试」，**绝不**补福利头")
         self.assertEqual(prov._benefit_models, set(), "不许把 404 学成福利模型")
         self.assertIn("未注册", str(err))
         self.assertIn("glm-5.3", str(err), "错误里要带上真正发出去的 model_id")

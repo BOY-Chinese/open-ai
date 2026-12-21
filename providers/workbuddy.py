@@ -139,12 +139,111 @@ def _strip_prefix(model: str) -> str:
     return m
 
 
+# ---- 动态模型目录落盘缓存 (2026-11-02 P3) --------------------------------
+# ★ 为什么需要（2026-11-02 事故实锤）：
+#   13:46:22 每日登录流程调 /v1/admin/reload-providers → 6 个 provider 实例
+#   **全部重建**，新实例的 `_upstream_models` 与动态别名是空的；而 reload 里
+#   **没有**跟着做模型刷新，下一次自动刷新要等 MODEL_REFRESH_INTERVAL=86400s。
+#   于是新实例只用静态 MODEL_ALIASES 归一化，未登记的 `wb-deepseek-v4.1-flash`
+#   把本地展示前缀原样发给腾讯 → `HTTP 400 code=11102 service info not found`
+#   （15:26:15 起 master 撞报，日志 5 波同因）。
+#   缓存让实例**一出生就有完整目录与别名**，网络失败/尚未刷新时也不退化。
+#   按 cfg_key 分键，workbuddy 与 workbuddy_intl 互不污染。
+_UPSTREAM_CACHE_NAME = "upstream_models.json"
+_UPSTREAM_CACHE_MAX = 512              # 单通道模型名上限（上游实测 16~60）
+
+
+def _upstream_cache_path() -> str:
+    return os.path.join(
+        getattr(_ap, "DATA_DIR", os.path.join(os.path.dirname(__file__), '..', 'data')),
+        _UPSTREAM_CACHE_NAME)
+
+
+def _load_upstream_cache(cfg_key: str) -> tuple[list[str], float]:
+    """读回本通道上次成功拉取的上游模型名。
+
+    任何异常（文件不存在/JSON 损坏/权限）都只当作「没有缓存」，绝不抛出去 ——
+    provider 构造期抛异常会让整个网关起不来，比模型名不全严重得多。
+    """
+    path = _upstream_cache_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            blob = json.load(f)
+    except FileNotFoundError:
+        return [], 0.0
+    except Exception as e:  # noqa: BLE001
+        logger.warning("workbuddy 模型缓存读取失败(忽略, 用静态表): %s: %s", path, e)
+        return [], 0.0
+    rec = (blob or {}).get(cfg_key) or {}
+    models = [str(m) for m in (rec.get("models") or [])
+              if isinstance(m, (str, int))][: _UPSTREAM_CACHE_MAX]
+    try:
+        ts = float(rec.get("ts") or 0.0)
+    except Exception:  # noqa: BLE001
+        ts = 0.0
+    return models, ts
+
+
+def _save_upstream_cache(cfg_key: str, models: list[str], ts: float) -> bool:
+    """原子写回本通道的模型名（临时文件 + os.replace，避免半截文件）。"""
+    path = _upstream_cache_path()
+    blob: dict = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            blob = loaded
+    except Exception:  # noqa: BLE001
+        pass                           # 读不到就整份重建，本通道马上覆盖写入
+    blob[cfg_key] = {"models": list(models)[: _UPSTREAM_CACHE_MAX], "ts": ts,
+                     "savedAt": time.strftime("%Y-%m-%d %H:%M:%S")}
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(blob, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)          # 原子替换: 任何时刻磁盘上都是完整文件
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("workbuddy 模型缓存写入失败(不影响本次刷新): %s: %s", path, e)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+# ★ P2 (2026-11-02): 本地**展示前缀**绝不许原样发给上游。
+#   目录对外统一成 `wb-<上游名>` (见 _model_ids)，上游却只认裸的 `<上游名>`。
+#   别名缺失时旧实现 `return raw` 会把 `wb-deepseek-v4.1-flash` 直接发出去，
+#   腾讯回 `HTTP 400 {"code":11102,"msg":"model [wb-deepseek-v4.1-flash]
+#   service info not found"}` —— 2026-11-02 实测：同一请求换裸名
+#   `deepseek-v4.1-flash` 正常出字，386ms 快速失败(没进模型)，且上游
+#   /v3/config 里该模型仍在列 —— 与内容/屏蔽词无关，纯粹是我们自己拼错名字。
+LOCAL_DISPLAY_PREFIXES = ("wb-",)
+# 上游真名里唯一以 `wb-` 开头者 (实测 /v3/config 60 个模型名)：
+# 无脑剥前缀会把它改坏成 `lite`，必须点名保留。
+UPSTREAM_NAMES_KEEPING_WB_PREFIX = ("wb-lite",)
+
+
 def normalize_model_name(model: str, default_model: str,
-                         aliases: dict | None = None) -> str:
+                         aliases: dict | None = None,
+                         local_prefixes: tuple = LOCAL_DISPLAY_PREFIXES) -> str:
     """把请求里的模型名归一化为上游认识的名字。
 
-    aliases: 实例级模型映射 (config.json providers.<name>.models 合并进
-    MODEL_ALIASES 后的结果), 便于在配置层增删模型而不改代码。
+    aliases: 实例级模型映射 (config.json providers.<name>.models 与
+    refresh_models() 动态拉到的上游目录合并进 MODEL_ALIASES 后的结果)，
+    便于在配置层增删模型而不改代码。
+
+    查找顺序 (每一步都**先认表**，所以 `wb-lite` 这种上游真名不会被误剥):
+      1. 原名命中表  → 直接用映射值；
+      2. 剥掉 `workbuddy-` / `custom-local:` 后命中表 → 用映射值；
+      3. `wb-` 前缀 + 剥完命中表 → 用映射值；
+      4. ★ 兜底: 表里查不到时，剥掉本地展示前缀把**裸的 upstream 名**发出去
+         (而不是带着 `wb-` 去撞 11102)。若目录本身是空的 (例如 reload-providers
+         之后还没刷过模型)，这一步就是自愈通道；上游若仍不认，报回来的名字
+         也是干净的裸名，不会误导成「模型被下线/被屏蔽」。
     """
     table = aliases if aliases is not None else MODEL_ALIASES
     raw = _strip_prefix(model)
@@ -154,6 +253,21 @@ def normalize_model_name(model: str, default_model: str,
         stripped = raw[3:]
         if stripped in table:
             return table[stripped]
+    for pfx in local_prefixes:
+        if not raw.startswith(pfx):
+            continue
+        cand = raw[len(pfx):]
+        if not cand:
+            break
+        if cand in table:
+            return table[cand]
+        if raw in UPSTREAM_NAMES_KEEPING_WB_PREFIX:
+            break                     # 上游真名，别再剥
+        logger.warning(
+            "workbuddy 模型 %r 不在别名表(%d 条)，剥掉本地展示前缀 %r 按裸名 %r 发上游；"
+            "若上游仍报 11102 则该模型确实不存在，或动态目录还没刷回来",
+            raw, len(table), pfx, cand)
+        return cand
     return raw or default_model
 
 
@@ -348,6 +462,28 @@ class WorkBuddyProvider(Provider):
         self._upstream_models: list[str] = []       # 最近一次从 /v3/config 拉到的上游模型名
         self._upstream_fetched_at: float = 0.0      # 上次成功拉取时间戳
         self._models_lock = asyncio.Lock()          # 刷新时防并发
+        # ★ P3 (2026-11-02): 先用磁盘缓存把目录/别名补齐，再做网络刷新。
+        #   reload-providers 会重建实例，若只靠内存，新实例在「下次刷新(最长24h)」
+        #   之前一直退化成静态表 —— 这正是 11102 的成因。缓存让出生即有全量别名。
+        cached_models, cached_ts = _load_upstream_cache(self.cfg_key())
+        if cached_models:
+            self._apply_upstream_models(cached_models, cached_ts)
+            logger.info("workbuddy 从磁盘缓存恢复模型目录: %s 共 %d 个 (上次刷新 %s)",
+                        self.cfg_key(), len(cached_models),
+                        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cached_ts))
+                        if cached_ts else "未知")
+
+    def _apply_upstream_models(self, models: list[str], ts: float) -> None:
+        """把上游模型名并进别名表（调用方负责持锁/时序）。
+
+        上游**真名**与本地 **wb- 显示名**都要能解析到真名；两者都用 setdefault，
+        以免覆盖 config.json 里人工指定的别名（人工配置优先级更高）。
+        """
+        self._upstream_models = list(models)
+        self._upstream_fetched_at = float(ts or time.time())
+        for m in models:
+            self.aliases.setdefault(m, m)
+            self.aliases.setdefault(f"wb-{m}", m)
 
     def _pick_account(self) -> dict:
         """按次数批量轮换: 返回当前账号 dict（跳过 enabled=false 的账号）。无可用账号时返回空 dict。"""
@@ -409,13 +545,11 @@ class WorkBuddyProvider(Provider):
             try:
                 models = await self._fetch_upstream_models()
                 if models:
-                    self._upstream_models = models
-                    self._upstream_fetched_at = time.time()
-                    for m in models:
-                        self.aliases.setdefault(m, m)
-                        self.aliases.setdefault(f"wb-{m}", m)
+                    self._apply_upstream_models(models, time.time())
                     logger.info("workbuddy 动态模型更新成功: %d 个 (%s)",
                                 len(models), ", ".join(models[:8]) + ("..." if len(models) > 8 else ""))
+                    # ★ P3: 落盘，供 reload/重启后的新实例立即恢复（原子替换）
+                    _save_upstream_cache(self.cfg_key(), models, self._upstream_fetched_at)
                     return True
                 logger.warning("workbuddy /v3/config 返回空模型列表, 保留现有列表")
             except Exception as e:  # noqa: BLE001

@@ -48,7 +48,16 @@ class HeaderTest(unittest.TestCase):
         h = U.wb_headers(self.ACC, 'www.workbuddy.cn', 'SaaS',
                          base='https://copilot.tencent.com')
         self.assertNotIn('X-Product-Code', h)
-        self.assertEqual(h['X-Enterprise-Id'], 'u1')   # 流水接口必须带
+        # ★ 2026-12-21 实测修正：个人账号 token 无 enterprise id，
+        #   带 X-Enterprise-Id 会被上游 403 → 流水采集全挂、看板不显示。
+        self.assertNotIn('X-Enterprise-Id', h)
+
+    def test_enterprise_account_sends_enterprise_id(self):
+        """企业账号显式配置了 enterpriseId 才带该头（个人账号不带，见上）。"""
+        h = U.wb_headers({'userId': 'u1', 'accessToken': 'tok',
+                          'enterpriseId': 'ent-9'}, 'www.workbuddy.cn', 'SaaS',
+                         base='https://www.workbuddy.cn')
+        self.assertEqual(h['X-Enterprise-Id'], 'ent-9')
 
     def test_intl_headers_carry_product_code(self):
         h = U.wb_headers(self.ACC, 'www.workbuddy.ai', 'workbuddy-ai',

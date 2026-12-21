@@ -469,16 +469,25 @@ def load_wb(cfg, spec=None):
 def wb_headers(acc, domain, product, base='https://copilot.tencent.com'):
     """WorkBuddy 系逐笔流水请求头。
 
-    ⚠️ request/daily-usage 必须带 X-Enterprise-Id (否则 400); 但 get-user-resource
-    恰相反, 带了会切到企业视角、隐藏个人资源包 (wb_today_packs 已剔除该头)。
-    国际版额外要求 X-Product-Code。
+    ★ 个人账号不要带 X-Enterprise-Id（2026-12-21 实测：带了 403、不带 200）。
+    企业账号若配置了 enterpriseId 才会带该头。get-user-resource 则一律不带
+    （带了会切到企业视角、隐藏个人资源包）。国际版额外要求 X-Product-Code。
     """
     headers = {'Content-Type': 'application/json', 'Accept': 'application/json',
                'Authorization': f"Bearer {acc.get('accessToken', '')}",
                'X-User-Id': acc.get('userId', ''),
                'X-Domain': domain, 'X-Product': product,
-               'X-Enterprise-Id': acc.get('userId', ''),
                'User-Agent': UA_WB, 'Accept-Language': 'zh'}
+    # ★★ 2026-12-21 修「上游有消耗但看板不显示」：个人账号 token 不含
+    #   enterprise id，带 X-Enterprise-Id: userId 会被上游 403 拒绝：
+    #     {"error":"Token does not contain any enterprise id"}
+    #   实测（真实账号）：带该头 403 / 不带 200（data.total=397，逐笔正常）。
+    #   旧注释「必须带否则 400」对当前个人账号已不成立；带错头反而把整条
+    #   流水采集打成 403 → 数据库停在旧日期 → 看板「有消耗却不显示」。
+    #   改为按账号能力发送：仅账号显式配置了 enterpriseId 时才带。
+    eid = str(acc.get('enterpriseId') or '').strip()
+    if eid:
+        headers['X-Enterprise-Id'] = eid
     if '.ai' in base:
         headers['X-Product-Code'] = product
     return headers
@@ -610,7 +619,7 @@ def collect_loomy(conn, cfg, collected_at, window_days=WINDOW_DAYS):
     """
     import loomy_client as lc
     day_start = time.strftime('%Y-%m-%d', time.localtime(now_ts() - window_days * 86400))
-    results, errors = lc.ledger_all_accounts(page_size=100, max_pages=5)
+    results, errors = lc.ledger_all_accounts(page_size=lc.LOOMY_LEDGER_PAGE_SIZE, max_pages=5)
     if not results:
         return 'loomy: 无可用账号 (请先在账号管理中登录)'
     cutoff = now_ts() - window_days * 86400
@@ -632,6 +641,128 @@ def collect_loomy(conn, cfg, collected_at, window_days=WINDOW_DAYS):
     return msg
 
 
+# ============ Loomy 消耗「估算兜底」(余额下降量) ============
+#
+# ★ 2026-11-11 为什么需要（master 报障「loomy 又读不到消耗数据」）：
+#   上游积分台账会**整段停止写入再批量补**：实测 11-10 22:41 之后连续 19 小时
+#   没有任何新 debit 流水，期间 chat 仍成功数百次；而同一时刻 /points/balance
+#   返回的余额是一直在减少的（实时）。
+#   所以台账冰冻期用「余额下降量」估算消耗，写进**独立平台 loomy_est**，
+#   绝不与台账（platform=loomy）混算 —— 台账补上来后按天取两者较大值即可
+#   （见 credits_api.merge_estimate），不会重复计数。
+LOOMY_EST_PLATFORM = 'loomy_est'          # 估算专用平台名（看板按通道合并）
+LOOMY_BALANCE_STATE = 'loomy_balance_state.json'
+
+
+def _loomy_balance_state_path():
+    return os.path.join(os.path.dirname(DB_PATH), LOOMY_BALANCE_STATE)
+
+
+def _load_loomy_balance_state():
+    """{uid: {'remaining': x, 'cum': y}} —— 坏文件按空处理，绝不中断采集。"""
+    path = _loomy_balance_state_path()
+    try:
+        with open(path, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # noqa: BLE001
+        log(f'loomy 余额状态读取失败(按空处理): {e}')
+        return {}
+
+
+def _save_loomy_balance_state(state):
+    path = _loomy_balance_state_path()
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)      # 原子替换，避免半截文件
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f'loomy 余额状态写入失败: {e}')
+        return False
+
+
+def loomy_estimate_used(prev, remaining):
+    """把「余额变化」折算成**单调累计消耗**。返回 (cum, delta)。
+
+    - 余额下降 → 记为消耗，累加到 cum；
+    - 余额上升（每日登录/任务奖励）→ 只更新基线，**不**产生负数消耗；
+    - 首次观测（prev=None）→ 只建基线，cum 归零（历史消耗无从得知，绝不瞎编）。
+    """
+    if remaining is None:
+        return (float(prev.get('cum') or 0) if prev else 0.0), 0.0
+    prev_cum = float(prev.get('cum') or 0) if prev else 0.0
+    if not prev or prev.get('remaining') is None:
+        return prev_cum, 0.0
+    try:
+        prev_rem = float(prev.get('remaining'))
+    except (TypeError, ValueError):
+        return prev_cum, 0.0
+    delta = prev_rem - float(remaining)
+    if delta <= 0:
+        return prev_cum, 0.0        # 余额没降（或涨了）→ 无消耗
+    return prev_cum + delta, delta
+
+
+def collect_loomy_balance(conn, cfg, collected_at):
+    """余额法估算 Loomy 消耗（台账冰冻时的兜底）。返回一行日志。
+
+    每账号 1 个轻量请求（/points/balance）；写 usage 时 platform=loomy_est，
+    uid 与台账一致，看板可按通道合并。
+    """
+    try:
+        import loomy_client as lc
+    except Exception as e:  # noqa: BLE001
+        return f'loomy 估算: 客户端不可用 ({e})'
+    seg = (cfg.get('providers') or {}).get('loomy') or {}
+    accs = [a for a in (seg.get('accounts') or []) if isinstance(a, dict)]
+    accs = [a for a in accs if a.get('enabled', True) and a.get('session')]
+    if not accs:
+        return 'loomy 估算: 无可用账号'
+    state = _load_loomy_balance_state()
+    ok = fail = base = dropped = 0
+    delta_sum = 0.0
+    for acc in accs:
+        uid = str(acc.get('userid') or '')
+        if not uid:
+            continue
+        data, err = lc.points_balance(acc.get('session'))
+        if err:
+            fail += 1
+            log(f'loomy 估算 {acc.get("phone") or uid[:8]}: 余额读取失败 {err}')
+            continue
+        remaining = lc.balance_remaining(data)
+        prev = state.get(uid)
+        cum, delta = loomy_estimate_used(prev, remaining)
+        state[uid] = {'remaining': remaining, 'cum': cum,
+                      'ts': int(collected_at),
+                      'dailyBalance': data.get('dailyBalance'),
+                      'balance': data.get('balance')}
+        row = quota_day_row(conn, LOOMY_EST_PLATFORM, uid, cum, collected_at,
+                            extra={'method': 'balance-delta',
+                                   'remaining': remaining,
+                                   'lastDelta': round(delta, 3)})
+        if row is None:
+            # row 为 None 有两种：①今天首次观测建基线；②本轮余额没降（无新增）
+            if prev is None or prev.get('remaining') is None:
+                base += 1
+        else:
+            db_upsert(conn, [row])
+            if float(delta or 0) > 0:
+                dropped += 1
+                delta_sum += float(delta or 0)
+        ok += 1
+    _save_loomy_balance_state(state)
+    tail = f', 建基线 {base} 个' if base else ''
+    if fail:
+        tail += f', 读取失败 {fail} 个'
+    return (f'loomy 估算(余额法): {ok} 个账号已读余额, 本轮余额下降 '
+            f'{delta_sum:.0f} 点 ({dropped} 个账号){tail}')
+
+
 def loomy_gains(conn, cfg):
     """Loomy 获取积分凭证 → gain 表。
 
@@ -645,7 +776,7 @@ def loomy_gains(conn, cfg):
     day = time.strftime('%Y-%m-%d')
     n = 0
     try:
-        results, errors = lc.ledger_all_accounts(page_size=100, max_pages=5)
+        results, errors = lc.ledger_all_accounts(page_size=lc.LOOMY_LEDGER_PAGE_SIZE, max_pages=5)
         for err in errors:
             log(f'gain loomy: 台账抓取失败 ({err})')
         for acc, items in results:
@@ -1006,6 +1137,8 @@ def collect_all(window_days=WINDOW_DAYS):
         msgs = [collect_trae(conn, cfg, collected_at, window_days)]
         msgs.extend(collect_all_workbuddy(conn, cfg, collected_at, window_days))
         msgs.append(collect_loomy(conn, cfg, collected_at, window_days))
+        # ★ 2026-11-11：台账冰冻期的估算兜底（写 platform=loomy_est，独立不混算）
+        msgs.append(collect_loomy_balance(conn, cfg, collected_at))
         # ★ 2026-10-24 新增：Qoder CN / Qoder 国际 / CodeArts 的消耗
         #   （此前这三通道在 usage 表里一行都没有 → 看板恒显示 0 消耗）
         msgs.extend(collect_quota_channels(conn, cfg, collected_at))

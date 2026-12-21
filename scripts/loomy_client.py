@@ -209,6 +209,49 @@ def query_points(session):
     except Exception:
         return False, f'HTTP {code}: {raw[:300]}'
 
+def points_balance(session):
+    """余额快照 (轻量，不含流水分页)。返回 (dict, err)。
+
+    data 字段 (实测): balance(常驻积分) / dailyBalance(当日池) /
+    availableBalance(= balance + dailyBalance)。1 个请求，适合每轮采集调用。
+
+    ★ 2026-11-11 为什么需要它：上游台账会整段停止写入再批量补（实测 11-10
+    22:41 之后连续 19 小时无新 debit 流水，而同期 chat 照常成功）。台账冰冻
+    期间看板拿不到消耗；但**余额一直是实时的**，所以用「余额下降量」做估算兜底。
+    """
+    token = str(session or '').strip()
+    if not token:
+        return {}, '缺少账号凭据 (请先登录 Loomy 账号)'
+    code, raw = _points_request('GET', '/api/v1/points/balance', token)
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return {}, f'HTTP {code}: {raw[:200]}'
+    if d.get('code') != '000000':
+        return {}, d.get('desc') or d.get('code') or raw[:200]
+    data = d.get('data') or {}
+    if not isinstance(data, dict):
+        return {}, f'余额响应形状异常: {raw[:120]}'
+    return data, None
+
+
+def balance_remaining(data):
+    """从余额快照里取「可用总量」——消耗估算的单调判据。
+
+    优先 availableBalance；缺字段时退回 balance + dailyBalance。
+    """
+    if not isinstance(data, dict):
+        return None
+    try:
+        av = data.get('availableBalance')
+        if av is not None:
+            return float(av)
+        b = float(data.get('balance') or 0)
+        dly = float(data.get('dailyBalance') or 0)
+        return b + dly
+    except (TypeError, ValueError):
+        return None
+
 def query_points_v2(session, direction='debit', granularity='chat'):
     code, raw = _points_request('GET', '/api/v2/points/records', session,
                                 {'pageNo': 1, 'pageSize': 20,
@@ -251,7 +294,91 @@ def account_token(acc):
                or '').strip()
 
 
-def points_ledger(session, page_size=100, max_pages=5, record_type='all'):
+# ★★ 2026-11-10 事故：上游按 pageSize 落到**不同的缓存副本**，其中大页是过期快照。
+#   实测同一账号、同样 pageNo=1，只改 pageSize：
+#     pageSize=5   → total=7946 最新 11-10 22:22（实时）
+#     pageSize=10  → total=7947 最新 11-10 22:25（实时）
+#     pageSize=20  → total=7809 最新 11-10 12:17（滞后）
+#     pageSize=50  → total=7947 最新 11-10 22:25（实时）
+#     pageSize=100 → total=7754 最新 11-09 19:41（**旧快照，整整滞了一天**）
+#   采集器原先固定用 pageSize=100 → 每轮都读同一份旧快照 → 上游日志显示
+#   「抓到 2544 条, 新增 0 条」，看板 Loomy 当日消耗恒为 0，而同期 chat 仍有
+#   1000+ 次调用。
+#
+#   补充实测（同一晚 22:39~22:44，账号 5596 正在服务请求）：
+#     该账号台账在调用发生**同一秒**就写入（22:41:14 调用 → 22:41:15 记账），
+#     说明上游本身是实时的；但同一账号换 pageSize 会落到**不同副本**，
+#     滞后从「几分钟」到「一天」不等（同一时刻 5/10/50 可能都落后另一次请求）。
+#     因此只提高「陈旧阈值」不够 —— 必须**无条件多档采样再合并**，才能稳定
+#     拿到最新那批条目。合并按 ledgerId 去重，幂等且不脏库。
+LOOMY_LEDGER_PAGE_SIZE = 50          # 分页主档（配合 max_pages 覆盖窗口）
+# 每轮额外采样的小页（各自可能命中不同副本）；代价极小、恒执行
+LOOMY_LEDGER_PROBE_PAGES = (10, 5)
+
+
+def _ledger_page(token, page, page_size, record_type):
+    """取一页台账。返回 (items, total, err)。"""
+    code, raw = _points_request('GET', '/api/v1/points/records', token,
+                                {'pageNo': page, 'pageSize': page_size,
+                                 'recordType': record_type})
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return [], 0, f'HTTP {code}: {raw[:200]}'
+    if d.get('code') != '000000':
+        return [], 0, d.get('desc') or d.get('code') or raw[:200]
+    data = d.get('data') or {}
+    batch = data.get('list') or []
+    try:
+        total = int(data.get('total') or 0)
+    except (TypeError, ValueError):
+        total = 0
+    return batch, total, None
+
+
+def _ledger_paged(token, page_size, max_pages, record_type):
+    """按档抓分页台账（newest-first）。返回 (items, err)。
+
+    ★ 2026-11-11: **不再用 `total` 提前结束翻页**。各副本的 `total` 互相打架
+      （实测同一账号 5/10/50 档报 7946/7947，20 档报 7809），甚至某副本只报 10，
+      于是 `len(items) >= total` 会在第一页就停 —— 采集日志里出现
+      「某账号=10 条」就是它。改成「取满 max_pages 页或翻到空页为止」，
+      代价是每轮最多多几次请求，换来不漏档。
+    """
+    items, page = [], 1
+    err = None
+    while page <= max_pages:
+        batch, _total, e = _ledger_page(token, page, page_size, record_type)
+        if e:
+            return items, e
+        if not batch:
+            break                 # 真的没数据了
+        items.extend(batch)
+        page += 1
+    return items, err
+
+
+def _merge_ledger(items, extra):
+    """按 ledgerId 去重合并，按 createdAt 倒序（幂等：重复抓不会造脏数据）。"""
+    seen = {str(it.get('ledgerId') or '') for it in items if it.get('ledgerId')}
+    out = list(items)
+    for it in extra:
+        lid = str(it.get('ledgerId') or '')
+        if lid and lid in seen:
+            continue
+        if lid:
+            seen.add(lid)
+        out.append(it)
+    out.sort(key=lambda x: int(x.get('createdAt') or 0), reverse=True)
+    return out
+
+
+def _ledger_newest(items):
+    return max((int(it.get('createdAt') or 0) for it in items), default=0)
+
+
+def points_ledger(session, page_size=LOOMY_LEDGER_PAGE_SIZE, max_pages=5,
+                  record_type='all'):
     """官方积分台账 (逐条 debit/credit 流水)。返回 (items, err)。
 
     item 字段 (实测): ledgerId / modelName / direction('debit'|'credit') /
@@ -259,35 +386,28 @@ def points_ledger(session, page_size=100, max_pages=5, record_type='all'):
 
     ⚠️ 鉴权整改: session 参数现在是**必填的本账号凭据**, 不再有共享 apiKey 兜底。
     采集器 (usage_collector) 按账号逐个调用, 把各账号自己的消耗流水写进库。
+
+    ★ 2026-11-10: 默认页大小 50，且**每轮都额外用小页采样 1 页并合并**。
+    上游不同 pageSize 会落到不同缓存副本，滞后从几分钟到一天不等（实测
+    pageSize=100 曾固定滞一天）。单靠「陈旧阈值」判断会漏：两个副本可能都
+    「看着不新」（比如都落后 10 分钟），但其中一个其实含最新几条。无条件
+    多档采样 + 按 ledgerId 合并，成本是每个账号多 2 个小请求，幂等、无脏数据。
     """
     token = str(session or '').strip()
     if not token:
         return [], '缺少账号凭据 (请先登录 Loomy 账号)'
-    items, page = [], 1
-    while page <= max_pages:
-        code, raw = _points_request('GET', '/api/v1/points/records', token,
-                                    {'pageNo': page, 'pageSize': page_size,
-                                     'recordType': record_type})
-        try:
-            d = json.loads(raw)
-        except Exception:
-            return items, f'HTTP {code}: {raw[:200]}'
-        if d.get('code') != '000000':
-            return items, d.get('desc') or d.get('code') or raw[:200]
-        data = d.get('data') or {}
-        batch = data.get('list') or []
-        items.extend(batch)
-        try:
-            total = int(data.get('total') or 0)
-        except (TypeError, ValueError):
-            total = 0
-        if not batch or len(items) >= total:
-            break
-        page += 1
-    return items, None
+    items, err = _ledger_paged(token, page_size, max_pages, record_type)
+    # 无条件小页采样：不同 pageSize = 不同副本，合并后才能稳定命中最新条目
+    for probe_size in LOOMY_LEDGER_PROBE_PAGES:
+        batch, _total, probe_err = _ledger_page(token, 1, probe_size, record_type)
+        if batch:
+            items = _merge_ledger(items, batch)
+        err = err or probe_err
+    return items, err
 
 
-def ledger_all_accounts(page_size=100, max_pages=5, record_type='all'):
+def ledger_all_accounts(page_size=LOOMY_LEDGER_PAGE_SIZE, max_pages=5,
+                        record_type='all'):
     """逐账号抓取积分台账。返回 ([(acc, items)], [err...])。
 
     鉴权整改的核心收益: 每条流水都归属于**产生它的那个账号**, 不再是

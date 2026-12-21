@@ -154,9 +154,16 @@ _UPSTREAM_CACHE_MAX = 512              # 单通道模型名上限（上游实测
 
 
 def _upstream_cache_path() -> str:
-    return os.path.join(
-        getattr(_ap, "DATA_DIR", os.path.join(os.path.dirname(__file__), '..', 'data')),
-        _UPSTREAM_CACHE_NAME)
+    """动态模型目录缓存路径。
+
+    ★ 发布版适配：`__file__` 只能出现在 except 兜底分支里
+    （打包态指向 _MEI 临时目录，installer/check_frozen_paths.py 门禁会拦）。
+    """
+    try:
+        data_dir = _ap.DATA_DIR  # type: ignore[union-attr]
+    except Exception:  # 源码态兜底
+        data_dir = os.path.join(os.path.dirname(__file__), '..', 'data')
+    return os.path.join(data_dir, _UPSTREAM_CACHE_NAME)
 
 
 def _load_upstream_cache(cfg_key: str) -> tuple[list[str], float]:

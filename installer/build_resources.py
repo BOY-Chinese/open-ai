@@ -104,7 +104,7 @@ REQUIRED_ENTRIES = [
     # 缺这个脚本 → signin_all 走到国际版分支时 ModuleNotFoundError，被 except
     # 吞掉只写日志 → **界面全绿但国际版活跃动作彻底不发生**（无任何外部症状）。
     'scripts/wb_web_daily.py',
-    'trae/server.js', 'trae/lib/sscronet.dll',
+    'trae/server.js', 'trae/agent_v3.js', 'trae/lib/sscronet.dll',
     'desktop/open-ai-desktop.exe',
     'uninstall.exe',
     # 前端源码 (用户改界面的本钱): 包管理定义 / Tauri 配置 / 相对路径

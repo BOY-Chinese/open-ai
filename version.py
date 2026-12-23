@@ -58,7 +58,7 @@ GUI「设置」页显示该版本号, 「一键更新」据此与 GitHub 最新 
 #     三通道消耗入流水库 / 周视图补柱子 / RESOURCE_LIMIT 等待拉长到约 160 秒
 #   * 追加（2026-10-27）Q：workbuddy 400/11128 复发 —— 整句提示词同义改写 +
 #     被拒请求体落盘 + 子进程 stdio 编码钉 UTF-8
-APP_VERSION = 'dev-v4.1'
+APP_VERSION = 'dev-v4.1.1'
 
 # 更新通道标识 (UPDATE_CHANNEL): 当前构建版本的更新通道, 决定「一键更新」在
 # GitHub Release Assets 中精确匹配文件名含该关键词的安装包。dev 通道匹配

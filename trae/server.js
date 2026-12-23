@@ -18,6 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { randomUUID } = require('crypto');
+const agentV3 = require('./agent_v3');
 
 // IPC 常量 (Broker 托管模式; 详细协议见 ../ipc.py 头注释)
 const PIPE_NAME = '\\\\.\\pipe\\open-ai.broker';
@@ -134,6 +135,21 @@ async function verifyAccount(acc) {
   }
 }
 
+// 读取 JWT 的 exp（毫秒）。仅用于「临期提前续期」判断，解析失败返回 0。
+function jwtExpMs(token) {
+  try {
+    const seg = String(token || '').split('.')[1];
+    if (!seg) return 0;
+    const payload = JSON.parse(Buffer.from(seg, 'base64url').toString('utf8'));
+    return payload && payload.exp ? Number(payload.exp) * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+// 每小时健康检查 + 8h 有效期：剩余 2h 内就续期，避免「检查时刚好还没过期、
+// 下一次检查时已经过期」的窗口（2026-12-23 07:59 的 401/1001 事故）。
+const RENEW_BEFORE_MS = 2 * 60 * 60 * 1000;
+
 // 续期结果: { tok: 新token|null, kind: 'ok'|'no-cookie'|'network'|'auth'|'http-<n>'|'verify-<三态>' }
 // 旧版静默返回 null, 失败原因全黑箱（2026-09-19 排障时无从判断是 cookie 死了
 // 还是网络抖了）—— 现在每个失败分支都落一条原因日志。
@@ -217,6 +233,19 @@ async function healthCheck(reason) {
       let note = '有效';
       if (ok) {
         acc.invalid = false;
+        const exp = jwtExpMs(acc.token);
+        if (exp && exp - Date.now() < RENEW_BEFORE_MS) {
+          const rr = await renewByCookie(acc);
+          if (rr.tok) {
+            acc.token = rr.tok;
+            updatedTokens[acc.uid] = rr.tok;
+            note = '有效(临期，已用 cookie 提前续期)';
+          } else if (rr.kind === 'network' || rr.kind === 'verify-network') {
+            note = '有效(临期续期遇网络异常，保留旧 token)';
+          } else {
+            note = '有效(临期续期失败，保留旧 token)';
+          }
+        }
       } else if (v === 'network') {
         // 网络/上游异常: 不动现有 invalid 标志, 更不据此判死（旧版误报的根源）
         note = '网络/上游异常(保留现状态, 不判失效)';
@@ -565,52 +594,216 @@ function hasModelVariant(name) {
   return /__(dev|max)$/i.test(String(name || ''));
 }
 
-// traeChat: 变体兜底 + 一次性回退
+// 把 error/done 先缓冲起来，给「模型名回退 / agent-v3 退路」留出判断空间。
+function makeBufferedHandlers(handlers) {
+  const st = {
+    emitted: false,
+    error: null,
+    done: null,
+    queueSeen: false,
+    lastPosition: null,
+  };
+  const buffered = {
+    onOutput: (o) => { st.emitted = true; handlers.onOutput(o); },
+    onUsage: (u) => handlers.onUsage && handlers.onUsage(u),
+    onDone: (fr) => { st.done = fr; },
+    onError: (msg) => { st.error = msg; },
+    // 排队事件只透传「位次」, 不传 queue_id 等内部标识; 由 HTTP 层决定是否提示
+    onQueue: (q) => {
+      st.queueSeen = true;
+      if (q && q.phase === 'wait' && Number.isFinite(q.position)) st.lastPosition = q.position;
+      if (handlers.onQueue) handlers.onQueue(q);
+    },
+    signal: handlers.signal,
+  };
+  return { st, buffered };
+}
+
+const V3_RATE_LIMIT_RE = /exceeded the rate limit/i;
+
+// traeChat: 变体兜底 + 4011 时 agent-v3 退路
 async function traeChat(body, handlers) {
   const { configName, modelName } = resolveModelNames(body.model);
   const userGaveVariant = hasModelVariant(modelName);
   const firstModelName = userGaveVariant ? modelName : `${modelName}${DEFAULT_VARIANT}`;
 
   // 首字节前先不把 error/done 透给调用方 (可能是可回退的模型名错误)
-  let emitted = false;
-  let deferredErr = null;
-  let deferredDone = null;
-  // 排队状态: 记录是否排过队 + 最后一次位次 (供流结束时的 queue_timeout 判定)
-  let queueSeen = false;
-  let lastPosition = null;
-  const buffered = {
-    onOutput: (o) => { emitted = true; handlers.onOutput(o); },
-    onUsage: (u) => handlers.onUsage && handlers.onUsage(u),
-    onDone: (fr) => { deferredDone = fr; },
-    onError: (msg) => { deferredErr = msg; },
-    // 排队事件只透传「位次」, 不传 queue_id 等内部标识; 由 HTTP 层决定是否提示
-    onQueue: (q) => {
-      queueSeen = true;
-      if (q && q.phase === 'wait' && Number.isFinite(q.position)) lastPosition = q.position;
-      if (handlers.onQueue) handlers.onQueue(q);
-    },
-    signal: handlers.signal,
-  };
-
-  const r1 = await traeChatOnce(body, configName, firstModelName, buffered);
-  const errText = String(r1.error || deferredErr || '');
-  if (!emitted && !userGaveVariant && RETRYABLE_MODEL_ERR.test(errText)) {
+  let { st, buffered } = makeBufferedHandlers(handlers);
+  let r1 = await traeChatOnce(body, configName, firstModelName, buffered);
+  let errText = String((r1 && r1.error) || st.error || '');
+  if (!st.emitted && !userGaveVariant && RETRYABLE_MODEL_ERR.test(errText)) {
     console.warn(`[trae-warn] ${configName}${DEFAULT_VARIANT} 被上游拒绝(${errText.slice(0, 60)}), 回退为不带 model_name 重试`);
-    return await traeChatOnce(body, configName, null, handlers);
+    ({ st, buffered } = makeBufferedHandlers(handlers));
+    r1 = await traeChatOnce(body, configName, null, buffered);
+    errText = String((r1 && r1.error) || st.error || '');
   }
+
+  // 2026-12: TRAE CN 对部分账号的 llm_utils_chat 整端点返回 4011，而官方 App/网页
+  // 聊天走 agent-v3 create_agent_task。首字节前才回退，已有输出绝不重发。
+  const rateLimited = !st.emitted
+    && (String(r1 && r1.code) === '4011' || V3_RATE_LIMIT_RE.test(errText));
+  if (rateLimited) {
+    console.warn(`[trae-warn] ${configName} llm_utils_chat 返回 4011/限流，尝试 agent-v3 create_agent_task 退路`);
+    const v3 = await traeChatV3Once(body, configName, handlers);
+    if (!v3.skipped) return v3;
+    console.warn(`[trae-v3] 请求含 agent-v3 暂不支持的输入（当前轮图片等），保留原 4011`);
+  }
+
   // 排队空转: 全程只排队、一个 token 都没出 → 明确标 queue_timeout, 不留「无信息空回复」
-  if (queueSeen && !emitted && !deferredErr) {
-    console.warn(`[trae-warn] ${configName} 排队期结束但无输出 (最后位次=${lastPosition}), 标记 queue_timeout`);
+  if (st.queueSeen && !st.emitted && !st.error) {
+    console.warn(`[trae-warn] ${configName} 排队期结束但无输出 (最后位次=${st.lastPosition}), 标记 queue_timeout`);
     if (handlers.onDone) handlers.onDone('queue_timeout');
-    return { error: null, queueTimeout: true, lastPosition };
+    return { error: null, queueTimeout: true, lastPosition: st.lastPosition };
   }
   // 无回退: 把缓冲的 error/done 按原语义补报给调用方
   // 修复(2026-09-18): r1.error (看门狗中止/读流异常路径写入的 lastError) 以前从不透传,
   // 导致"长回答中途被看门狗掐断/客户端中止"也被当成正常 stop 静默收尾 → 半截回复无任何提示。
-  if (deferredErr) handlers.onError && handlers.onError(deferredErr);
+  if (st.error) handlers.onError && handlers.onError(st.error);
   else if (r1 && r1.error) handlers.onError && handlers.onError(r1.error);
-  if (deferredDone) handlers.onDone && handlers.onDone(deferredDone);
+  if (st.done) handlers.onDone && handlers.onDone(st.done);
   return r1;
+}
+
+/**
+ * agent-v3 退路（TRAE CN create_agent_task）。
+ *
+ * 只在 llm_utils_chat 以 4011 拒绝、且还没有吐出任何内容时调用。
+ * 请求/响应仍走内嵌 aha 网络栈；设备号按账号派生 15 位 + 64 hex 的 CN 聊天形态。
+ * 图片上传不在本实现内：当前轮含图片时返回 {skipped:true}，由调用方保留原错误。
+ */
+async function traeChatV3Once(body, configName, { onOutput, onUsage, onDone, onError, signal }) {
+  const { acc } = pickAccount();
+  const device = agentV3.deriveDevice(acc, DEVICE_ID);
+  const task = agentV3.buildRequest(body, acc, configName, device);
+  if (!task) return { skipped: true };
+  const sealed = agentV3.seal(JSON.stringify(task));
+  const headers = agentV3.headers(acc, device, {
+    appId: (CFG.headers && CFG.headers['x-app-id']) || agentV3.V3_APP_ID,
+    brand: 'All Series',
+  }, sealed);
+  console.log(`[trae-v3] ${configName} uid=${acc.uid} agent-v3 请求 (tools=${Array.isArray(body.tools) ? body.tools.length : 0})`);
+
+  const ac = new AbortController();
+  const upstreamSignal = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+  let watchdogTripped = null;
+  let resp;
+  try {
+    resp = await ahaNet.fetch(agentV3.V3_ORIGIN + agentV3.V3_PATH, {
+      method: 'POST',
+      headers,
+      body: sealed.body,
+      signal: upstreamSignal,
+    });
+  } catch (e) {
+    const msg = `Trae agent-v3 请求失败: ${(e && e.message) || e}`;
+    console.error(`[trae-v3] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, v3: true };
+  }
+  if (resp.status !== 200) {
+    const text = await resp.text().catch(() => '');
+    const msg = `Trae agent-v3 HTTP ${resp.status}: ${text.slice(0, 300)}`;
+    console.error(`[trae-v3] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, v3: true };
+  }
+  const ct = String(resp.headers.get('content-type') || '');
+  if (!ct.includes('event-stream')) {
+    const text = await resp.text().catch(() => '');
+    let code = null;
+    let message = text.slice(0, 300);
+    try {
+      const j = JSON.parse(text);
+      if (j && typeof j === 'object') {
+        code = j.code ?? (j.error && j.error.code) ?? null;
+        message = j.message ?? (j.error && j.error.message) ?? message;
+      }
+    } catch { /* 非 JSON 原样进入错误文案 */ }
+    const msg = `Trae agent-v3 返回非事件流${code != null ? ` (code=${code})` : ''}: ${message}`;
+    console.error(`[trae-v3] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, code, v3: true };
+  }
+
+  // 看门狗：与旧通道同口径，防止上游挂死。
+  const armWatchdog = (ms, label) => setTimeout(() => {
+    if (watchdogTripped) return;
+    watchdogTripped = `${label} ${Math.round(ms / 1000)}s 无上游数据`;
+    console.error(`[trae-v3] 看门狗触发: ${watchdogTripped} → abort 上游连接`);
+    try { ac.abort(); } catch { /* ignore */ }
+  }, ms);
+  let wd = armWatchdog(60000, '首字节');
+  const FEED = () => {
+    clearTimeout(wd);
+    wd = armWatchdog(120000, '读流中断');
+  };
+
+  let lastError = null;
+  let lastCode = null;
+  let finishSeen = false;
+  let toolIndex = 0;
+  try {
+    for await (const part of agentV3.parts(
+      agentV3.parseSse(resp.body, FEED),
+      Array.isArray(body.tools) ? body.tools : [],
+    )) {
+      if (part.error) {
+        lastError = part.error;
+        lastCode = part.code;
+        console.error(`[trae-v3] event:error code=${lastCode}: ${String(lastError).slice(0, 300)}`);
+        break;
+      }
+      if (part.reasoning) onOutput && onOutput({ reasoning_content: part.reasoning });
+      if (part.text) onOutput && onOutput({ response: part.text });
+      if (part.call) {
+        const index = toolIndex++;
+        onOutput && onOutput({
+          tool_calls: [{
+            index,
+            id: part.call.id,
+            type: 'function',
+            function_call: { name: part.call.name, arguments: part.call.arguments },
+          }],
+        });
+      }
+      if (part.usage) onUsage && onUsage(part.usage);
+      if (part.finish) {
+        finishSeen = true;
+        onDone && onDone(part.finish);
+      }
+    }
+  } catch (e) {
+    if (watchdogTripped) {
+      lastError = `Trae agent-v3 上游${watchdogTripped} (连接已中止)`;
+    } else if (e && e.name === 'AbortError') {
+      lastError = 'Trae agent-v3 上游连接被中止 (AbortError)';
+    } else {
+      lastError = `Trae agent-v3 流式读取失败: ${(e && e.message) || e}`;
+    }
+  } finally {
+    clearTimeout(wd);
+    try {
+      // 必须 await：cancel() 在锁住的流上返回 rejected promise，不 await 会变成
+      // unhandledRejection，Node 24 下直接杀掉整个 Trae 后端。
+      if (resp.body && !resp.body.locked && typeof resp.body.cancel === 'function') {
+        await resp.body.cancel();
+      }
+    } catch { /* ignore */ }
+  }
+  if (lastError) {
+    const msg = `Trae agent-v3: ${lastError}`;
+    console.error(`[trae-v3] 失败${lastCode != null ? ` (code=${lastCode})` : ''}: ${String(lastError).slice(0, 300)}`);
+    onError && onError(msg);
+    return { error: msg, code: lastCode, v3: true };
+  }
+  if (!finishSeen) {
+    const msg = 'Trae agent-v3: 事件流提前结束（未收到 turn_completion）';
+    console.error(`[trae-v3] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, v3: true };
+  }
+  console.log(`[trae-v3] ${configName} 完成 (tools=${toolIndex})`);
+  return { error: null, v3: true };
 }
 
 async function traeChatOnce(body, configName, modelName, { onOutput, onUsage, onDone, onError, onQueue, signal }) {
@@ -651,27 +844,33 @@ async function traeChatOnce(body, configName, modelName, { onOutput, onUsage, on
   const MAX_ATTEMPTS = 3;
   let resp = null;
   let lastFetchErr = null;
+  let usedAcc = null;
+  const chatUrl = 'https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat';
+  // 把「按账号拼头 + POST」收成一处；遇到 401/1001 时用同一账号的新 token
+  // 重发，见下方 auth 重试。
+  const askUpstream = (acc) => ahaNet.fetch(chatUrl, {
+    method: 'POST',
+    headers: {
+      ...BASE_HDRS,
+      // 上游 v3 要求三头同 token (Cloud-IDE-JWT / X-Cloudide-Token / X-Ide-Token)
+      // 以及账号 uid (X-Uid); 缺失时部分模型会报 param invalid / 鉴权失败
+      'authorization': `Cloud-IDE-JWT ${acc.token}`,
+      'x-cloudide-token': acc.token,
+      'x-ide-token': acc.token,
+      'x-uid': acc.uid || '',
+      'content-type': 'application/json',
+      'x-request-id': 'req_' + randomUUID(),
+      'x-trae-request-id': randomUUID(),
+      'referer': chatUrl,
+    },
+    body: JSON.stringify(reqBody),
+    signal: upstreamSignal,
+  });
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const acc = pickAccount().acc;
+    usedAcc = acc;
     try {
-      resp = await ahaNet.fetch('https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat', {
-        method: 'POST',
-        headers: {
-          ...BASE_HDRS,
-          // 上游 v3 要求三头同 token (Cloud-IDE-JWT / X-Cloudide-Token / X-Ide-Token)
-          // 以及账号 uid (X-Uid); 缺失时部分模型会报 param invalid / 鉴权失败
-          'authorization': `Cloud-IDE-JWT ${acc.token}`,
-          'x-cloudide-token': acc.token,
-          'x-ide-token': acc.token,
-          'x-uid': acc.uid || '',
-          'content-type': 'application/json',
-          'x-request-id': 'req_' + randomUUID(),
-          'x-trae-request-id': randomUUID(),
-          'referer': 'https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat',
-        },
-        body: JSON.stringify(reqBody),
-        signal: upstreamSignal,
-      });
+      resp = await askUpstream(acc);
     } catch (e) {
       lastFetchErr = e;
       resp = null;
@@ -700,9 +899,53 @@ async function traeChatOnce(body, configName, modelName, { onOutput, onUsage, on
   }
 
   if (resp.status !== 200) {
-    const errText = await resp.text();
-    console.error(`[trae-err] HTTP ${resp.status}: ${errText.slice(0, 300)}`);
-    throw new Error(`Trae API ${resp.status}: ${errText.slice(0, 500)}`);
+    let authRetried = false;
+    while (resp.status !== 200) {
+      const errText = await resp.text();
+      console.error(`[trae-err] HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+      let code = null;
+      try {
+        const j = JSON.parse(errText);
+        if (j && typeof j === 'object' && j.code !== undefined && j.code !== null) {
+          code = j.code;
+        }
+      } catch { /* 非 JSON 错误体 */ }
+      const msg = `Trae API ${resp.status}: ${errText.slice(0, 500)}`;
+
+      // 2026-12-23: JWT 过期时上游回 HTTP 401 + code=1001。旧健康检查每小时
+      // 才跑一次，token 若在两次检查之间到期，聊天会一直报「无法认证」，
+      // DSH 还会把 AUTH 显示成「API 密钥无效」。这里用 cookie 续一次并重发
+      // 原请求；续期失败才把原错误抛给客户端。
+      if (resp.status === 401 && usedAcc && !authRetried
+          && (String(code) === '1001' || /not able to authenticate/i.test(errText))) {
+        authRetried = true;
+        console.warn(`[trae-warn] ${configName} 上游 401/1001（token 过期），用 cookie 续期后重试`);
+        const rr = await renewByCookie(usedAcc);
+        if (rr.tok) {
+          usedAcc.token = rr.tok;
+          persistAccounts({ [usedAcc.uid]: rr.tok });
+          console.log(`[trae-warn] token 已续期(uid=${usedAcc.uid})，重试当前请求`);
+          try {
+            resp = await askUpstream(usedAcc);
+          } catch (e) {
+            throw new Error(`Trae API 续期后重试失败: ${(e && e.message) || e}`);
+          }
+          continue;
+        }
+        console.error(`[trae-err] token 续期失败(uid=${usedAcc.uid}): kind=${rr.kind}`);
+      }
+
+      // 2026-12-23: 同一个「llm_utils_chat 端点被拒」在受限账号上还会以
+      // HTTP 403 + code=4011 / access_rejected [U002] 出现（不是 200+SSE error）。
+      // 之前只在 SSE 路径做 agent-v3 回退，这里的 403 会直接抛给客户端，DSH 把它
+      // 归为 AUTH，界面就显示成「API 密钥无效」。现在把这条也交给 traeChat 的
+      // 4011 回退判断；其它 403（例如真正的鉴权/权限错误）仍按原样抛出。
+      if (String(code) === '4011' || /access_rejected\s*\[U002\]/i.test(errText)) {
+        console.warn(`[trae-warn] llm_utils_chat HTTP ${resp.status} 4011/U002，交给 agent-v3 退路`);
+        return { error: msg, code: code ?? 4011 };
+      }
+      throw new Error(msg);
+    }
   }
 
   const reader = resp.body.getReader();
@@ -710,6 +953,7 @@ async function traeChatOnce(body, configName, modelName, { onOutput, onUsage, on
   let buffer = '';
   let currentEvent = null;
   let lastError = null;
+  let lastErrorCode = null;
 
   // 无数据看门狗: 防上游/TTNet 挂死导致的「无限等待」。
   // 注意与心跳的区别 —— 心跳是发给客户端的保活(会重置网关的读超时),
@@ -763,6 +1007,7 @@ async function traeChatOnce(body, configName, modelName, { onOutput, onUsage, on
         try {
           const e = JSON.parse(data);
           lastError = e.message || JSON.stringify(e);
+          lastErrorCode = (e && e.code !== undefined && e.code !== null) ? e.code : null;
           console.error('[trae-err] event:error:', lastError.slice(0, 300));
           onError(lastError);
         } catch { /* ignore */ }
@@ -829,7 +1074,7 @@ async function traeChatOnce(body, configName, modelName, { onOutput, onUsage, on
   } finally {
     clearTimeout(wd);
   }
-  return { error: lastError };
+  return { error: lastError, code: lastErrorCode };
 }
 
 // ======================= OpenAI SSE 格式 =======================

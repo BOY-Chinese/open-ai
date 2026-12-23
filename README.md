@@ -9,11 +9,22 @@
 - 多条自定义 **Auto 路由链**：把真实模型串成虚拟模型，按序故障转移
 - 桌面端 + 管理面 REST：账号「真状态」、模型列表与倍率、API 密钥、积分看板、操作日志、一键更新
 
-> 当前版本 **v4.1**（`version.py` 单源定义 `APP_VERSION` / `UPDATE_CHANNEL`）。
+> 当前版本 **v4.1.1**（`version.py` 单源定义 `APP_VERSION` / `UPDATE_CHANNEL`）。
 > dev（开源/开发者版）与 portable（普通用户版）两个通道**功能完全一致**，区别只在交付形态
 > （前者装源码、需自备 Python 3.10+；后者装冻结 exe + 内嵌运行时）。
 
 ---
+
+## v4.1.1 更新内容（2026-12）
+
+本次是 **Trae 通道恢复** 小版本：
+
+- **4011 自动改走 agent-v3**：TRAE CN 对部分账号的 `llm_utils_chat` 会返回 `4011`（`200 + SSE error` 或 `HTTP 403 access_rejected [U002]`），现象是「频率限制」或「API 密钥无效」。现在在尚未输出内容时自动改走官方聊天通道 `create_agent_task`（agent-v3），并按账号派生 CN 聊天设备（15 位 deviceId + 64 hex machineId）。
+- **修复回退后的偶发崩溃**：agent-v3 流收尾正确释放 SSE reader 锁，不再因 `ReadableStream is locked` 杀掉 Node 后端、出现「无法建立到上游的连接」。
+- **token 过期自动续期**：上游 `401 + code=1001` 时用 cookie 续期并重试；健康检查在 JWT 剩余不足 2 小时时提前续期，覆盖每小时检查之间的过期窗口。
+- 无需改 `config.json`、无前端改动；升级安装包后重启 open-ai 即可。
+
+> 详细清单、验证记录与回滚方式见 `open-ai三端同步文件夹/v4.1.1同步.md` + MEMORY.md。
 
 ## v4.1 更新内容（2026-12）
 

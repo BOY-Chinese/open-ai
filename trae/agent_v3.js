@@ -10,8 +10,8 @@
  * 协议事实来自 TRAE CN 3.4.38 客户端行为，公开复核见：
  *   - magpie-community/plugins#2204（0.2.83 起移植此传输层）
  *   - shuishuipingan/trae2api-hub  trae_agent_v3.py（MIT）
- * 两者均为 MIT；这里按其 wire format 用 CommonJS 重新实现，仅保留
- * open-ai 需要的部分（纯文本对话、工具声明、用量；暂不做图片上传）。
+ * 两者均为 MIT；这里按其 wire format 用 CommonJS 重新实现。
+ * 覆盖纯文本对话、工具声明、当前轮图片上传、用量与 SSE 事件归一化。
  */
 
 const {
@@ -20,6 +20,7 @@ const {
   randomBytes,
   randomUUID,
 } = require('crypto');
+const { crc32 } = require('zlib');
 
 const V3_ORIGIN = 'https://api5-normal.mchost.guru';
 const V3_PATH = '/api/agent/v3/create_agent_task';
@@ -31,6 +32,16 @@ const V3_BASE_KEY = Buffer.from(
   'hex',
 );
 const OLD_IMAGE = '[历史图片（早前轮次已发过，本轮未重新附上）]';
+const IMAGE_MIME_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+const DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_CACHE_LIMIT = 2048;
+const IMAGE_CACHE = new Map(); // uid:sha256 -> image_id（image_id 按账号隔离）
 
 /**
  * 2026-12 起 CN 聊天设备要 15 位数字 device_id + 64 位 hex machine_id。
@@ -82,13 +93,13 @@ function seal(plain, {
   };
 }
 
-/** 官方客户端 agent-v3 请求头（含封包用的 pin / 时间）。 */
-function headers(acc, device, site, sealed) {
+/** 官方客户端通用请求头（不带封包的 pin / 时间，也用于图片上传）。 */
+function authHeaders(acc, device, site, accept = 'application/json') {
   const trace = randomBytes(16).toString('hex');
   const span = randomBytes(8).toString('hex');
   return {
     'Content-Type': 'application/json',
-    'Accept': 'text/event-stream',
+    'Accept': accept,
     'User-Agent': 'TraeClient/TTNet',
     'Authorization': `Cloud-IDE-JWT ${acc.token}`,
     'X-Cloudide-Token': acc.token,
@@ -120,6 +131,13 @@ function headers(acc, device, site, sealed) {
     'X-Flow-Traceparent': `04-${trace}-${span}-01`,
     'X-Request-Id': 'req_' + randomUUID(),
     'X-Trae-Request-Id': randomUUID(),
+  };
+}
+
+/** 官方客户端 agent-v3 请求头（含封包用的 pin / 时间）。 */
+function headers(acc, device, site, sealed) {
+  return {
+    ...authHeaders(acc, device, site, 'text/event-stream'),
     'X-Request-Pin': sealed.pin,
     'X-Requested-At': sealed.at,
     'X-Requested-At-Ms': String(Date.now()),
@@ -127,12 +145,272 @@ function headers(acc, device, site, sealed) {
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI 对话 → agent-v3 单条 user_input 提示
+// 图片：解析、账号隔离上传（get_resource_upload_url → PUT → commit）
 // ---------------------------------------------------------------------------
 
-const isImage = (p) => !!p && typeof p === 'object'
-  && (p.type === 'image_url' || p.type === 'image' || p.type === 'input_image'
-    || p.image_url != null);
+function imageLimits({ maxImageBytes, maxTotalImageBytes } = {}) {
+  const fromEnv = (name, fallback) => {
+    const raw = process.env[name];
+    if (raw === undefined || raw === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error(`${name} must be a positive integer in bytes`);
+    }
+    return Math.floor(n);
+  };
+  const max = maxImageBytes ?? fromEnv('TRAE_AGENT_V3_MAX_IMAGE_BYTES', DEFAULT_MAX_IMAGE_BYTES);
+  const total = maxTotalImageBytes ?? fromEnv('TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES', DEFAULT_MAX_TOTAL_IMAGE_BYTES);
+  if (max > total) {
+    throw new Error('TRAE_AGENT_V3_MAX_IMAGE_BYTES cannot exceed TRAE_AGENT_V3_MAX_TOTAL_IMAGE_BYTES');
+  }
+  return { max, total };
+}
+
+function parseInlineImage(url, limit) {
+  if (typeof url !== 'string' || !url.trim()) {
+    throw new Error('image_url.url must be a non-empty string');
+  }
+  const s = url.trim();
+  if (!s.startsWith('data:')) {
+    throw new Error('agent-v3 images require inline base64 data URLs (data:image/png;base64,...); remote URLs are not supported');
+  }
+  const comma = s.indexOf(',');
+  if (comma < 0) throw new Error('invalid data URL in image');
+  const header = s.slice(0, comma).trim().toLowerCase();
+  const encoded = s.slice(comma + 1);
+  const m = /^data:(image\/(?:png|jpeg|webp|gif));base64$/.exec(header);
+  if (!m) {
+    throw new Error('unsupported image data URL (png/jpeg/webp/gif base64 only)');
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+    throw new Error('invalid base64 data in image');
+  }
+  if (encoded.length > 4 * Math.ceil(limit / 3)) {
+    throw new Error(`image size limit exceeded (${limit} bytes decoded)`);
+  }
+  const data = Buffer.from(encoded, 'base64');
+  if (!data.length) throw new Error('empty image');
+  if (data.length > limit) {
+    throw new Error(`image size limit exceeded (${limit} bytes decoded)`);
+  }
+  return { data, mime: m[1], ext: IMAGE_MIME_EXT[m[1]] };
+}
+
+function imageUrlOf(part) {
+  if (!part || typeof part !== 'object') return null;
+  const img = part.image_url;
+  if (img && typeof img === 'object' && typeof img.url === 'string') return img.url;
+  if (typeof img === 'string') return img;
+  const ptype = String(part.type || '').toLowerCase();
+  if (['image_url', 'image', 'input_image'].includes(ptype) || 'image_url' in part) {
+    for (const key of ['url', 'image', 'data']) {
+      const val = part[key];
+      if (typeof val === 'string' && val) return val;
+      if (val && typeof val === 'object' && typeof val.url === 'string') return val.url;
+    }
+  }
+  return null;
+}
+
+function contentParts(content) {
+  if (content == null) return [];
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  if (Array.isArray(content)) return content;
+  if (typeof content === 'object') return [content];
+  return [{ type: 'text', text: String(content) }];
+}
+
+function renderMessageParts(content, { current, state, limits }) {
+  const pieces = [];
+  for (const part of contentParts(content)) {
+    const url = imageUrlOf(part);
+    if (url !== null) {
+      if (current) {
+        if (state.remaining <= 0) {
+          throw new Error(`agent-v3 image total size limit exceeded (${limits.total} bytes)`);
+        }
+        const limit = Math.min(limits.max, state.remaining);
+        let parsed;
+        try {
+          parsed = parseInlineImage(url, limit);
+        } catch (e) {
+          if (state.remaining < limits.max && /size limit/i.test(e.message)) {
+            throw new Error(`agent-v3 image total size limit exceeded (${limits.total} bytes)`);
+          }
+          throw e;
+        }
+        state.remaining -= parsed.data.length;
+        state.images.push({
+          ...parsed,
+          sha256: createHash('sha256').update(parsed.data).digest('hex'),
+        });
+        pieces.push(`[Image #${state.images.length}]`);
+      } else {
+        pieces.push(OLD_IMAGE);
+      }
+      continue;
+    }
+    const text = textOf(part);
+    if (text) pieces.push(text);
+  }
+  return pieces.join('\n').trim();
+}
+
+function unwrapEnvelope(obj) {
+  if (!obj || typeof obj !== 'object') return {};
+  for (const key of ['Result', 'result', 'data', 'Data']) {
+    const inner = obj[key];
+    if (inner && typeof inner === 'object'
+        && (inner.store_infos || inner.upload_hosts || inner.success_oids
+          || inner.override_resource_id || inner.overrideResourceId)) {
+      return inner;
+    }
+  }
+  return obj;
+}
+
+function firstUploadHost(uploadHosts) {
+  if (typeof uploadHosts === 'string') return uploadHosts;
+  if (Array.isArray(uploadHosts)) {
+    for (const host of uploadHosts) {
+      if (typeof host === 'string' && host.trim()) return host.trim();
+      if (host && typeof host === 'object') {
+        for (const key of ['host', 'url', 'upload_host', 'domain']) {
+          if (typeof host[key] === 'string' && host[key].trim()) return host[key].trim();
+        }
+      }
+    }
+  }
+  return '';
+}
+
+function findOverrideId(obj) {
+  if (!obj) return '';
+  if (Array.isArray(obj)) {
+    for (const v of obj) {
+      const x = findOverrideId(v);
+      if (x) return x;
+    }
+    return '';
+  }
+  if (typeof obj !== 'object') return '';
+  for (const key of ['override_resource_id', 'overrideResourceId']) {
+    if (typeof obj[key] === 'string' && obj[key].trim()) return obj[key].trim();
+  }
+  for (const v of Object.values(obj)) {
+    const x = findOverrideId(v);
+    if (x) return x;
+  }
+  return '';
+}
+
+function cacheImageId(key, imageId) {
+  if (IMAGE_CACHE.size >= IMAGE_CACHE_LIMIT) {
+    const first = IMAGE_CACHE.keys().next().value;
+    IMAGE_CACHE.delete(first);
+  }
+  IMAGE_CACHE.set(key, imageId);
+}
+
+function clearImageCache() {
+  IMAGE_CACHE.clear();
+}
+
+/** 上传当前轮图片（同账号、同设备），返回可直接放进任务体的 image_id。 */
+async function uploadImage(acc, image, device, {
+  origin = V3_ORIGIN,
+  fetchImpl,
+  timeout = 60000,
+  site = {},
+  signal,
+} = {}) {
+  if (!image || !image.data || !image.mime) {
+    throw new Error('image is missing data/mime');
+  }
+  const data = Buffer.isBuffer(image.data) ? image.data : Buffer.from(image.data);
+  if (!data.length) throw new Error('empty image data');
+  const mime = String(image.mime).toLowerCase();
+  if (!IMAGE_MIME_EXT[mime]) {
+    throw new Error(`unsupported image MIME type: ${mime}`);
+  }
+  const uid = String((acc && acc.uid) || '');
+  const digest = image.sha256 || createHash('sha256').update(data).digest('hex');
+  const cacheKey = `${uid}:${digest}`;
+  if (IMAGE_CACHE.has(cacheKey)) return IMAGE_CACHE.get(cacheKey);
+
+  const doFetch = fetchImpl || fetch;
+  const base = String(origin || V3_ORIGIN).replace(/\/+$/, '');
+  const reqSignal = signal || AbortSignal.timeout(timeout);
+  const auth = authHeaders(acc, device, site, 'application/json');
+  const filename = `${randomUUID()}.${IMAGE_MIME_EXT[mime]}`;
+  const postJson = async (path, payload) => {
+    const r = await doFetch(base + path, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify(payload),
+      signal: reqSignal,
+    });
+    if (!r.ok) {
+      const t = await r.text().catch(() => '');
+      throw new Error(`HTTP ${r.status} ${t.slice(0, 200)}`);
+    }
+    const t = await r.text();
+    if (!t) return {};
+    try { return JSON.parse(t); } catch { return {}; }
+  };
+
+  const meta = await postJson('/api/ide/v1/get_resource_upload_url', {
+    targets: [filename],
+    biz_type: 'image',
+  });
+  const info = unwrapEnvelope(meta);
+  const stores = Array.isArray(info.store_infos) ? info.store_infos : [];
+  const store = stores[0] && typeof stores[0] === 'object' ? stores[0] : {};
+  const storeUri = String(store.store_uri || store.storeUri || '').trim();
+  const uploadAuth = String(store.auth || store.Authorization || '').trim();
+  const sessionKey = String(info.session_key || info.sessionKey || '').trim();
+  let override = String(store.override_resource_id || store.overrideResourceId
+    || findOverrideId(info) || '').trim();
+  if (!storeUri) throw new Error('image upload URL response has no store_uri');
+  let putUrl = storeUri;
+  if (!/^https?:\/\//i.test(putUrl)) {
+    const host = firstUploadHost(info.upload_hosts || info.uploadHosts);
+    if (!host) throw new Error('image upload URL response has no upload_hosts');
+    putUrl = (host.includes('://') ? host : `https://${host}`).replace(/\/+$/, '')
+      + '/' + putUrl.replace(/^\/+/, '');
+  }
+  const r = await doFetch(putUrl, {
+    method: 'PUT',
+    headers: {
+      'Authorization': uploadAuth,
+      'Content-CRC32': crc32(data).toString(16).padStart(8, '0'),
+      'Content-Type': mime,
+    },
+    body: data,
+    signal: reqSignal,
+  });
+  if (!r.ok) {
+    const t = await r.text().catch(() => '');
+    throw new Error(`image upload failed: HTTP ${r.status} ${t.slice(0, 200)}`);
+  }
+  // commit 是 advisory：失败不应掩盖已经成功的 PUT。
+  try {
+    const committed = await postJson('/api/ide/v1/commit_resource_upload_result', {
+      oids: [storeUri],
+      success_oids: [storeUri],
+      session_key: sessionKey,
+      biz_type: 'image',
+    });
+    override = findOverrideId(committed) || override;
+  } catch { /* ignore */ }
+  const imageId = override || storeUri;
+  cacheImageId(cacheKey, imageId);
+  return imageId;
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI 对话 → agent-v3 单条 user_input 提示
+// ---------------------------------------------------------------------------
 
 const textOf = (p) => {
   if (typeof p === 'string') return p;
@@ -144,23 +422,26 @@ const textOf = (p) => {
   return '';
 };
 
-const partsOf = (c) => (c == null ? [] : typeof c === 'string' ? [c] : Array.isArray(c) ? c : [c]);
-const said = (c) => partsOf(c)
-  .map((p) => (isImage(p) ? OLD_IMAGE : textOf(p)))
-  .filter(Boolean)
-  .join('\n')
-  .trim();
-
 /**
- * 把整段对话拍平成一个 prompt。当前轮（最后一条 user 及其之后）含图片时
- * 返回 null：agent-v3 只接受已上传的图片，本实现暂不做上传，交给旧通道。
+ * 把整段对话拍平成一个 prompt，并收集当前轮（末尾连续 user 消息）的图片。
+ * 当前轮图片以 [Image #N] 标记返回，由调用方上传成 image_id 后随任务提交；
+ * 历史轮次/系统/工具消息里的图片只做文字占位，不重复上传。
  */
-function flatten(messages) {
+function flatten(messages, { maxImageBytes, maxTotalImageBytes } = {}) {
   if (!Array.isArray(messages)) return null;
-  let turn = messages.length;
-  while (turn > 0 && messages[turn - 1]?.role === 'user') turn--;
-  for (let i = turn; i < messages.length; i++) {
-    if (partsOf(messages[i]?.content).some(isImage)) return null;
+  const limits = imageLimits({ maxImageBytes, maxTotalImageBytes });
+  let turnStart = messages.length;
+  const last = messages[messages.length - 1];
+  const lastRole = last && typeof last === 'object'
+    ? String(last.role ?? '').trim().toLowerCase() : '';
+  if (lastRole === 'user') {
+    turnStart = messages.length - 1;
+    while (turnStart > 0) {
+      const prev = messages[turnStart - 1];
+      if (prev && typeof prev === 'object'
+          && String(prev.role ?? '').trim().toLowerCase() === 'user') turnStart--;
+      else break;
+    }
   }
   const names = new Map();
   for (const m of messages) {
@@ -170,18 +451,21 @@ function flatten(messages) {
   }
   const blocks = [];
   const system = [];
-  for (const m of messages) {
+  const state = { remaining: limits.total, images: [] };
+  for (let idx = 0; idx < messages.length; idx++) {
+    const m = messages[idx];
     if (!m || typeof m !== 'object') continue;
     const role = String(m.role ?? 'user').toLowerCase();
     if (role === 'system' || role === 'developer') {
-      const t = said(m.content);
+      const t = renderMessageParts(m.content, { current: false, state, limits });
       if (t) system.push(t);
       continue;
     }
     if (role === 'user') {
-      blocks.push('User: ' + said(m.content));
+      const t = renderMessageParts(m.content, { current: idx >= turnStart, state, limits });
+      blocks.push('User: ' + t);
     } else if (role === 'assistant') {
-      const t = said(m.content);
+      const t = renderMessageParts(m.content, { current: false, state, limits });
       let out = t ? 'Assistant: ' + t : 'Assistant:';
       for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
         const name = String(c?.function?.name ?? c?.name ?? '').trim();
@@ -193,13 +477,15 @@ function flatten(messages) {
     } else if (role === 'tool' || role === 'function') {
       const id = String(m.tool_call_id ?? '');
       const name = String(m.name ?? names.get(id) ?? '').trim();
-      blocks.push(`Tool result (call_id=${id}${name ? ', name=' + name : ''}):\n` + said(m.content));
+      const t = renderMessageParts(m.content, { current: false, state, limits });
+      blocks.push(`Tool result (call_id=${id}${name ? ', name=' + name : ''}):\n` + t);
     } else {
-      blocks.push(`${role}: ${said(m.content)}`);
+      const t = renderMessageParts(m.content, { current: false, state, limits });
+      blocks.push(`${role}: ${t}`);
     }
   }
   if (!blocks.length) return null;
-  return { prompt: blocks.join('\n\n'), system: system.join('\n\n') };
+  return { prompt: blocks.join('\n\n'), system: system.join('\n\n'), images: state.images };
 }
 
 /** OpenAI tools → agent-v3 的 MCP server "client"。 */
@@ -284,11 +570,30 @@ function variablesOf(acc, device, model, prompt, system, now) {
   };
 }
 
-/** 构造 create_agent_task 的未加密 body；图片在当前轮时返回 null。 */
-function buildRequest(req, acc, model, device, { conv = '', effort = '', now = new Date() } = {}) {
-  const flat = flatten(req.messages);
-  if (!flat) return null;
-  const query = JSON.stringify([{ type: 'text', data: { content: flat.prompt } }]);
+/**
+ * 构造 create_agent_task 的未加密 body。
+ * 调用方需先上传当前轮图片，并把对应的 image_id 数组传进来。
+ */
+function buildRequest(req, acc, model, device, {
+  conv = '',
+  effort = '',
+  now = new Date(),
+  flat = null,
+  imageIds = [],
+} = {}) {
+  const doc = flat || flatten(req.messages);
+  if (!doc) return null;
+  const ids = (Array.isArray(imageIds) ? imageIds : []).filter(Boolean).map(String);
+  if (doc.images.length && ids.length !== doc.images.length) {
+    throw new Error(`image upload count mismatch: ${ids.length}/${doc.images.length}`);
+  }
+  const queryItems = [{ type: 'text', data: { content: doc.prompt } }];
+  const userMessages = [{ type: 'text', text_content: doc.prompt }];
+  for (const id of ids) {
+    userMessages.push({ type: 'image', image_id: id });
+    queryItems.push({ type: 'image', data: { image_id: id } });
+  }
+  const query = JSON.stringify(queryItems);
   const tools = toolsOf(req);
   const body = {
     agent_id: null,
@@ -315,7 +620,7 @@ function buildRequest(req, acc, model, device, { conv = '', effort = '', now = n
     query,
     user_input: {
       id: randomBytes(12).toString('hex'),
-      messages: [{ type: 'text', text_content: flat.prompt }],
+      messages: userMessages,
       query,
     },
     history_id_list: [],
@@ -324,7 +629,7 @@ function buildRequest(req, acc, model, device, { conv = '', effort = '', now = n
     mcp_tool_list: tools.list,
     mcp_tool_name: tools.names,
     render_context: {
-      variables: JSON.stringify(variablesOf(acc, device, model, flat.prompt, flat.system, now)),
+      variables: JSON.stringify(variablesOf(acc, device, model, doc.prompt, doc.system, now)),
       references: {},
     },
     request_seq: 1,
@@ -350,8 +655,8 @@ function buildRequest(req, acc, model, device, { conv = '', effort = '', now = n
     mcp_folder_base_path: '',
     enable_decouple_model_extra_config: true,
     history_message_limit: 600,
-    raw_rules: flat.system
-      ? [{ file_path: 'SYSTEM_INSTRUCTIONS.md', content: flat.system, rule_type: 'always_apply' }]
+    raw_rules: doc.system
+      ? [{ file_path: 'SYSTEM_INSTRUCTIONS.md', content: doc.system, rule_type: 'always_apply' }]
       : [],
   };
   if (effort) body.reasoning_effort_level = String(effort);
@@ -601,6 +906,10 @@ module.exports = {
   seal,
   headers,
   flatten,
+  parseInlineImage,
+  imageLimits,
+  uploadImage,
+  clearImageCache,
   toolsOf,
   buildRequest,
   parseSse,

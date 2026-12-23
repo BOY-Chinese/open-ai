@@ -20,6 +20,7 @@
 本次是 **Trae 通道恢复** 小版本：
 
 - **4011 自动改走 agent-v3**：TRAE CN 对部分账号的 `llm_utils_chat` 会返回 `4011`（`200 + SSE error` 或 `HTTP 403 access_rejected [U002]`），现象是「频率限制」或「API 密钥无效」。现在在尚未输出内容时自动改走官方聊天通道 `create_agent_task`（agent-v3），并按账号派生 CN 聊天设备（15 位 deviceId + 64 hex machineId）。
+- **当前轮图片也走 agent-v3**：图片先按同账号上传资源（`get_resource_upload_url` → PUT → commit）拿到 `image_id`，再随 `create_agent_task` 提交；受限账号的视觉请求不再因旧端点 4011 而失败。历史轮次图片仍只做文字占位。
 - **修复回退后的偶发崩溃**：agent-v3 流收尾正确释放 SSE reader 锁，不再因 `ReadableStream is locked` 杀掉 Node 后端、出现「无法建立到上游的连接」。
 - **token 过期自动续期**：上游 `401 + code=1001` 时用 cookie 续期并重试；健康检查在 JWT 剩余不足 2 小时时提前续期，覆盖每小时检查之间的过期窗口。
 - 无需改 `config.json`、无前端改动；升级安装包后重启 open-ai 即可。

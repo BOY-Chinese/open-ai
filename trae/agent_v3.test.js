@@ -8,8 +8,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  createHash,
   createDecipheriv,
 } = require('crypto');
+const { crc32 } = require('zlib');
 const agentV3 = require('./agent_v3');
 
 const ACC = { uid: '3563934691888170', token: 'test-token', device_id: '9697021' };
@@ -84,17 +86,44 @@ test('flatten: 角色、工具调用、工具结果都进入单条 prompt', () =
   assert.match(flat.prompt, /Tool result \(call_id=c1, name=get_time\):\n2026-12-23/);
 });
 
-test('flatten: 当前轮图片返回 null；历史图片用占位符', () => {
+test('flatten: 当前轮图片收集为 [Image #N]，历史图片用占位符', () => {
   const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } };
-  assert.equal(agentV3.flatten([
-    { role: 'user', content: [{ type: 'text', text: 'look' }, image] },
-  ]), null);
   const flat = agentV3.flatten([
+    { role: 'user', content: [{ type: 'text', text: 'look' }, image] },
+  ]);
+  assert.equal(flat.images.length, 1);
+  assert.equal(flat.images[0].mime, 'image/png');
+  assert.match(flat.prompt, /\[Image #1\]/);
+
+  const historical = agentV3.flatten([
     { role: 'user', content: [{ type: 'text', text: 'look' }, image] },
     { role: 'assistant', content: 'seen' },
     { role: 'user', content: 'next' },
   ]);
-  assert.match(flat.prompt, /历史图片/);
+  assert.equal(historical.images.length, 0);
+  assert.match(historical.prompt, /历史图片/);
+});
+
+test('flatten: 当前轮多张图片按顺序编号', () => {
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } };
+  const flat = agentV3.flatten([
+    { role: 'user', content: [{ type: 'text', text: 'a' }, image, image] },
+  ]);
+  assert.equal(flat.images.length, 2);
+  assert.match(flat.prompt, /\[Image #1\]/);
+  assert.match(flat.prompt, /\[Image #2\]/);
+});
+
+test('parseInlineImage: 拒绝远程 URL、非法 base64 和超限图片', () => {
+  assert.throws(() => agentV3.parseInlineImage('https://example.com/a.png', 1024),
+    /inline base64 data URLs/);
+  assert.throws(() => agentV3.parseInlineImage('data:image/png;base64,AAAA', 2),
+    /size limit/);
+  assert.throws(() => agentV3.parseInlineImage('data:image/png;base64,!!!!', 1024),
+    /invalid base64/);
+  const img = agentV3.parseInlineImage('data:image/png;base64,AA==', 1024);
+  assert.equal(img.mime, 'image/png');
+  assert.equal(img.data.length, 1);
 });
 
 test('buildRequest: 模型名原样、mcp_tool_name 是 map、tools 进 mcp_tool_list', () => {
@@ -127,6 +156,78 @@ test('buildRequest: 模型名原样、mcp_tool_name 是 map、tools 进 mcp_tool
   assert.equal(typeof body.mcp_tool_list[0].tools[0].input_schema, 'string');
   assert.deepEqual(JSON.parse(body.render_context.variables).powered_by,
     'deepseek-v4.1-flash-1214');
+});
+
+test('buildRequest: 当前轮图片的 image_id 进入 user_input.messages 与 query', () => {
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } };
+  const req = {
+    model: 'deepseek-v4.1-flash-1214',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, image] }],
+  };
+  const flat = agentV3.flatten(req.messages);
+  const body = agentV3.buildRequest(req, ACC, 'deepseek-v4.1-flash-1214', DEVICE, {
+    flat,
+    imageIds: ['img-1'],
+  });
+  assert.equal(body.user_input.messages.length, 2);
+  assert.deepEqual(body.user_input.messages[1], { type: 'image', image_id: 'img-1' });
+  const query = JSON.parse(body.query);
+  assert.equal(query.length, 2);
+  assert.deepEqual(query[1], { type: 'image', data: { image_id: 'img-1' } });
+  assert.match(flat.prompt, /\[Image #1\]/);
+});
+
+test('uploadImage: 同账号上传三段链路、取 override image_id 并缓存', async () => {
+  agentV3.clearImageCache();
+  const data = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+  const image = {
+    data,
+    mime: 'image/png',
+    ext: 'png',
+    sha256: createHash('sha256').update(data).digest('hex'),
+  };
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body });
+    if (url === 'https://api.example.test/api/ide/v1/get_resource_upload_url') {
+      const request = JSON.parse(init.body);
+      assert.equal(request.biz_type, 'image');
+      assert.equal(request.targets.length, 1);
+      assert.match(request.targets[0], /\.png$/);
+      return new Response(JSON.stringify({
+        Result: {
+          session_key: 'sk',
+          store_infos: [{ store_uri: 'abc.png', auth: 'Bearer upload' }],
+          upload_hosts: ['https://upload.example'],
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url === 'https://upload.example/abc.png') {
+      assert.equal(init.method, 'PUT');
+      assert.equal(init.headers['Authorization'], 'Bearer upload');
+      assert.equal(init.headers['Content-Type'], 'image/png');
+      assert.equal(init.headers['Content-CRC32'], crc32(data).toString(16).padStart(8, '0'));
+      return new Response('', { status: 200 });
+    }
+    if (url === 'https://api.example.test/api/ide/v1/commit_resource_upload_result') {
+      return new Response(JSON.stringify({
+        Result: { override_resource_id: 'img-123' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error('unexpected fetch: ' + url);
+  };
+  const id = await agentV3.uploadImage(ACC, image, DEVICE, {
+    origin: 'https://api.example.test',
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(id, 'img-123');
+  assert.equal(calls.length, 3);
+  const again = await agentV3.uploadImage(ACC, image, DEVICE, {
+    origin: 'https://api.example.test',
+    fetchImpl: fakeFetch,
+  });
+  assert.equal(again, 'img-123');
+  assert.equal(calls.length, 3);
 });
 
 test('parseSse + parts: 流式文本、reasoning、run_mcp 拆包、用量与 finish', async () => {

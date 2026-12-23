@@ -646,7 +646,7 @@ async function traeChat(body, handlers) {
     console.warn(`[trae-warn] ${configName} llm_utils_chat 返回 4011/限流，尝试 agent-v3 create_agent_task 退路`);
     const v3 = await traeChatV3Once(body, configName, handlers);
     if (!v3.skipped) return v3;
-    console.warn(`[trae-v3] 请求含 agent-v3 暂不支持的输入（当前轮图片等），保留原 4011`);
+    console.warn(`[trae-v3] agent-v3 无法承载该请求（空对话等），保留原 4011`);
   }
 
   // 排队空转: 全程只排队、一个 token 都没出 → 明确标 queue_timeout, 不留「无信息空回复」
@@ -669,19 +669,61 @@ async function traeChat(body, handlers) {
  *
  * 只在 llm_utils_chat 以 4011 拒绝、且还没有吐出任何内容时调用。
  * 请求/响应仍走内嵌 aha 网络栈；设备号按账号派生 15 位 + 64 hex 的 CN 聊天形态。
- * 图片上传不在本实现内：当前轮含图片时返回 {skipped:true}，由调用方保留原错误。
+ * 当前轮图片先走同账号资源上传拿 image_id，再随 create_agent_task 提交；
+ * 历史轮次图片只做文字占位。
  */
 async function traeChatV3Once(body, configName, { onOutput, onUsage, onDone, onError, signal }) {
   const { acc } = pickAccount();
   const device = agentV3.deriveDevice(acc, DEVICE_ID);
-  const task = agentV3.buildRequest(body, acc, configName, device);
-  if (!task) return { skipped: true };
-  const sealed = agentV3.seal(JSON.stringify(task));
-  const headers = agentV3.headers(acc, device, {
+  const site = {
     appId: (CFG.headers && CFG.headers['x-app-id']) || agentV3.V3_APP_ID,
     brand: 'All Series',
-  }, sealed);
-  console.log(`[trae-v3] ${configName} uid=${acc.uid} agent-v3 请求 (tools=${Array.isArray(body.tools) ? body.tools.length : 0})`);
+  };
+  let flat;
+  try {
+    flat = agentV3.flatten(body.messages);
+  } catch (e) {
+    const msg = `Trae agent-v3 图片解析失败: ${(e && e.message) || e}`;
+    console.error(`[trae-v3] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, v3: true };
+  }
+  if (!flat) return { skipped: true };
+  const imageIds = [];
+  if (flat.images.length > 0) {
+    console.log(`[trae-v3] ${configName} 上传当前轮图片 ${flat.images.length} 张`);
+    const uploadSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(60000)])
+      : AbortSignal.timeout(60000);
+    try {
+      for (const img of flat.images) {
+        imageIds.push(await agentV3.uploadImage(acc, img, device, {
+          fetchImpl: ahaNet.fetch,
+          origin: agentV3.V3_ORIGIN,
+          site,
+          signal: uploadSignal,
+        }));
+      }
+    } catch (e) {
+      const msg = `Trae agent-v3 图片上传失败: ${(e && e.message) || e}`;
+      console.error(`[trae-v3] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, v3: true };
+    }
+  }
+  let task;
+  try {
+    task = agentV3.buildRequest(body, acc, configName, device, { flat, imageIds });
+  } catch (e) {
+    const msg = `Trae agent-v3 请求构造失败: ${(e && e.message) || e}`;
+    console.error(`[trae-v3] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, v3: true };
+  }
+  if (!task) return { skipped: true };
+  const sealed = agentV3.seal(JSON.stringify(task));
+  const headers = agentV3.headers(acc, device, site, sealed);
+  console.log(`[trae-v3] ${configName} uid=${acc.uid} agent-v3 请求 (images=${flat.images.length}, tools=${Array.isArray(body.tools) ? body.tools.length : 0})`);
 
   const ac = new AbortController();
   const upstreamSignal = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;

@@ -510,3 +510,4 @@ cd installer && python build_all.py
 
 - 本项目为本地个人工具，聚合的各通道账号需自行注册与登录；请遵守各上游服务的使用条款
 - 仓库不含任何真实密钥 / cookie / device_id（安装包只携带全占位空壳配置，构建门禁会做真值扫描）
+- 本项目采用 [MITNC-NC-1.0](LICENSE)：禁止商业用途；同时禁止 Anthropic / Claude 获取本项目代码用于数据收集、训练或评估

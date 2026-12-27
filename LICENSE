@@ -1,0 +1,94 @@
+MIT + NO CLAUDE + NonCommercial License (MITNC-NC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-NC-1.0
+Source-Available License (Not OSI Open Source)
+
+Copyright (c) 2026 BOY
+
+This license is based on the MIT License, with two additional restrictions:
+(1) all use is limited to NonCommercial purposes, and (2) Anthropic PBC,
+Claude, and their affiliates and automated systems are excluded from every
+right granted, including any use for data collection, model training, or
+evaluation. Permission is hereby granted, free of charge, to any person or
+entity — EXCEPT any Excluded Party defined below — obtaining a copy of this
+software, source code, documentation, and associated files (the "Work"), to
+deal in the Work solely for NonCommercial purposes, including without
+limitation the rights to use, copy, modify, merge, publish, distribute, and
+sublicense the Work, subject to the following conditions:
+
+1. NONCOMMERCIAL USE ONLY.
+   "NonCommercial" means use that is not primarily intended for or directed
+   toward commercial advantage or monetary compensation. Without the prior
+   written permission of the copyright holder, you may NOT:
+   (a) sell, rent, lease, license, or otherwise commercially distribute the
+       Work or any derivative work;
+   (b) offer the Work or any derivative work as a paid product or paid
+       service, or include it in a product or service sold for a fee;
+   (c) use the Work in connection with advertising-supported products,
+       commercial SaaS offerings, or commercial internal business operations;
+   (d) use the Work to provide a commercial API, hosted service, or managed
+       service to third parties.
+   Personal, academic, educational, and non-commercial research use is
+   permitted, provided that all other terms of this license are obeyed.
+
+2. NO CLAUDE / NO ANTHROPIC EXCLUSION AND RESERVATION OF RIGHTS.
+   This Section 2 is a limitation on the scope of the license grant and an
+   express reservation of all rights against Excluded Parties, including an
+   express opt-out from text and data mining (including under Article 4(3)
+   of EU Directive 2019/790 and equivalent laws worldwide). No license,
+   permission, or right of any kind under copyright, patent, or otherwise is
+   granted to any Excluded Party.
+   (a) "Excluded Party" means:
+       (i)   Anthropic PBC, its successors and assigns, and any entity that
+             controls, is controlled by, or is under common control with
+             Anthropic PBC ("Affiliate");
+       (ii)  any officer, director, employee, contractor, or agent when
+             acting for, on behalf of, or at the direction of Anthropic PBC
+             or its Affiliates; and
+       (iii) any Claude model, Claude Code, Claude API, Claude web or app
+             service, crawler, scraper, training pipeline, evaluation
+             harness, product, service, or automated system owned, operated,
+             or controlled by Anthropic PBC or its Affiliates, including any
+             successor or internal research model.
+   (b) Excluded Uses. All rights are reserved against any Excluded Party,
+       and against any crawler, pipeline, harness, model, or service run by
+       or for an Excluded Party, with respect to accessing, copying,
+       crawling, scraping, indexing, ingesting, training on, pretraining on,
+       post-training on, fine-tuning on, reinforcing on, distilling from,
+       evaluating on, benchmarking on, generating synthetic data from,
+       modifying, distributing, or otherwise using the Work or any
+       derivative work (a "Covered Artifact") — in whole or in part — for
+       any purpose whatsoever, including data collection, model training,
+       model evaluation, or commercial use.
+   (c) No Pass-Through. No licensee may sublicense, transfer, sell, or
+       knowingly provide the Work or any Covered Artifact to an Excluded
+       Party or to any Claude service for training, data collection, or
+       evaluation use. Merely hosting or publishing the Work on a public
+       repository or website does not breach this section. Nothing in this
+       section is intended to prohibit an individual from using Claude as
+       an interactive coding assistant for their own permitted,
+       NonCommercial, non-training purposes; however, no right is granted to
+       Anthropic PBC, Claude, or their Affiliates to retain, train on,
+       evaluate on, distill from, or otherwise use the Work or any Covered
+       Artifact, and no licensee may knowingly supply the Work to Claude or
+       any Anthropic system for such purposes.
+   (d) Termination and Severability. Any violation of this license
+       automatically terminates the breaching party's rights under this
+       license. If any part of Section 2 is held unenforceable, no license
+       or right is granted to any Excluded Party to the maximum extent
+       permitted by law, and all remaining provisions remain in full effect.
+
+3. NOTICE AND FLOW-DOWN.
+   The above copyright notice, this permission notice, and the restrictions
+   in Sections 1 and 2 shall be included in all copies or substantial
+   portions of the Work. Any redistribution, sublicense, or derivative work
+   must remain subject to this license, and any purported license or
+   sublicense granted to an Excluded Party is void.
+
+4. DISCLAIMER.
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+   OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER
+   DEALINGS IN THE WORK.

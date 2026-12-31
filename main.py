@@ -40,7 +40,14 @@ import collections
 import json
 import logging
 import os
+import re
 import time
+
+# 2026-12-31: 先于任何第三方 import 清理残留的环境变量代理(127.0.0.1:7897
+# 死代理事故), 让本进程及其网络请求一律直连, 见 app_paths.ensure_direct_connect。
+from app_paths import ensure_direct_connect as _ensure_direct_connect
+
+_ensure_direct_connect()
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -53,7 +60,6 @@ from anthropic_api import (anthropic_to_openai, openai_to_anthropic,
 from auto_router import (auto_chat, auto_stream, AutoExhausted,
                          resolve_auto_chain, load_auto_chains)
 from image_util import normalize_request, upgrade_text_image_paths
-from prompt_sanitizer import sanitize_body
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -94,6 +100,80 @@ PROVIDERS = build_providers(CONFIG)
 
 app = FastAPI(title="Open-API 聚合网关", version="1.0.0")
 
+# ======================= 长任务流式稳定性 (2026-12-30) =======================
+# 背景：Trae 里把网关当自定义模型（OpenAI 兼容）跑长任务时经常「断联」，实测：
+#   1) WorkBuddy 大上下文首 token 可达 60s+，期间网关对客户端一个字节都不发
+#      （上游的 `: heartbeat` 被 provider 解析层忽略），客户端/中间层易按空闲
+#      超时掐断连接；
+#   2) 重启/停止网关时监听端口立刻关闭，在途长任务的下一次模型调用直接
+#      connection refused（Trae 报 `code=-102 connect_refused ... HTTP Status: 500`）。
+# 处理：
+#   - SSE 空闲超过 SSE_KEEPALIVE_SECONDS 时补发 `: keep-alive` 注释行保活；
+#   - 记录在途流式请求数 activeStreams（`/` 暴露，bootstrap stop/restart 会等它归零）；
+#   - 网关收到 Broker 关闭指令后先等在途流结束（有上限）再退出。
+SSE_KEEPALIVE_SECONDS = float(os.environ.get("OPENAPI_SSE_KEEPALIVE", "15") or 15)
+SHUTDOWN_DRAIN_SECONDS = float(os.environ.get("OPENAI_SHUTDOWN_DRAIN_SECONDS", "12") or 12)
+_ACTIVE_STREAMS = 0
+
+
+def _stream_begin() -> None:
+    global _ACTIVE_STREAMS
+    _ACTIVE_STREAMS += 1
+
+
+def _stream_end() -> None:
+    global _ACTIVE_STREAMS
+    _ACTIVE_STREAMS = max(0, _ACTIVE_STREAMS - 1)
+
+
+async def _sse_keepalive(source, interval: float = SSE_KEEPALIVE_SECONDS):
+    """给 SSE 数据流补心跳注释行（`: keep-alive`），防止空闲断链。
+
+    `source` 产出的是完整的 SSE 文本块（`data: {...}\\n\\n` 等）。超过
+    `interval` 秒没有新数据时先发一条 SSE 注释（标准 SSE 解析器/OpenAI SDK
+    都会忽略注释行），上游一有数据继续原样转发。
+    """
+    if interval <= 0:
+        async for item in source:
+            yield item
+        return
+    pending = asyncio.ensure_future(source.__anext__())
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                yield ": keep-alive\\n\\n"
+                continue
+            try:
+                item = pending.result()
+            except StopAsyncIteration:
+                return
+            yield item
+            pending = asyncio.ensure_future(source.__anext__())
+    finally:
+        if not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except BaseException:  # noqa: BLE001
+                pass
+        aclose = getattr(source, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _tracked_sse(source):
+    """在途流计数 + SSE 保活：包住产出 SSE 文本块的异步生成器。"""
+    _stream_begin()
+    try:
+        async for item in _sse_keepalive(source):
+            yield item
+    finally:
+        _stream_end()
+
 # 模型每日自动刷新: 启动时强制拉取一次上游 /v3/config, 之后每 24h 拉一次。
 # 拉取失败自动回退上次结果/静态表, 不影响网关启动与既有请求。
 MODEL_REFRESH_INTERVAL = 86400  # 秒
@@ -105,8 +185,8 @@ def _normalize_body(body: dict) -> None:
     1) developer → system (所有 provider 生效)
     2) 图片引用 (本地路径 / http(s) URL / 残缺 data URI) → base64 data URI
     3) 文本里内嵌的本地图片路径 → 升级为真实图片块 (可选增强, 失败静默)
-    4) 提示词净化: 抹掉会触发上游渠道校验的竞品 harness 身份指纹
-       (2026-10-20 事故: workbuddy 通道 400 code=11128)
+    4) 提示词净化已下沉到 workbuddy provider（见 providers/workbuddy.py）：
+       只有该通道会做渠道校验，其他通道不再无谓改写产品名。
 
     全程 try/except: 归一化是「增强」, 绝不能因为它把正常请求打死 ——
     转不了的图片保持原样交下游, 由下游按自己的语义处理/报错。
@@ -123,10 +203,6 @@ def _normalize_body(body: dict) -> None:
                 logger.info("文本内嵌图片路径升级: %d 张", n)
     except Exception as e:  # noqa: BLE001
         logger.warning("文本图片路径升级失败 (已跳过): %s", e)
-    try:
-        sanitize_body(body)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("提示词净化失败 (已跳过, 不影响转发): %s", e)
 
 
 async def _refresh_workbuddy_models(force: bool = False):
@@ -313,6 +389,7 @@ async def root():
         "providers": {name: p.list_models() for name, p in PROVIDERS.items()},
         "models": [m["id"] for p in PROVIDERS.values() for m in p.list_models()],
         "endpoints": ["GET /v1/models", "POST /v1/chat/completions"],
+        "activeStreams": _ACTIVE_STREAMS,
     }
 
 
@@ -333,6 +410,43 @@ async def list_models(request: Request):
         data.append({"id": _c["name"], "object": "model", "created": 0,
                      "owned_by": "auto-chain"})
     return {"object": "list", "data": data}
+
+
+# 上游业务码里含 401 的假象：Trae 的 **4011**(ABNORMAL_ACCOUNT_LIMIT) 等「端点级拒绝/
+# 额度限制」被旧版 `"401" in msg` 误判成 401 认证失败，网关于是回 auth_error + HTTP 401，
+# DSH 显示「API 密钥无效」，把用户引向重登（2026-12-28 排障）。
+# 注意：Trae 的 1001/1002 才是真·认证失败（官方错误码表：认证错误，请重新登录），照旧算 auth。
+_NOT_AUTH_CODES_RE = re.compile(
+    r'"code"\s*:\s*\"?(4007|4008|4009|4010|4011|4012|4013|4015|4021|4026|5900000)\b'
+    r"|\bcode=(4007|4008|4009|4010|4011|4012|4013|4015|4021|4026|5900000)\b",
+    re.IGNORECASE,
+)
+_ENDPOINT_REJECT_RE = re.compile(r"access_rejected|access-rejected", re.IGNORECASE)
+_AUTH_HINT_RE = re.compile(
+    r"(?<!\d)401(?!\d)"
+    r"|unauthenticated"
+    r"|invalid token"
+    r"|token expired"
+    r"|not able to authenticate"
+    r"|认证失败"
+    r"|authentication failed",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_auth_error(msg: str) -> bool:
+    """上游异常是否真属于「凭证失效/未认证」。
+
+    只有真鉴权线索（HTTP 401 / unauthenticated / invalid token / 认证失败…）才算；
+    命中 Trae 的限流/额度/端点拒绝业务码（4011 等）或 `access_rejected` 时一律不算，
+    避免把「上游拒绝了这个端点」冒充成「API 密钥无效」。
+    """
+    text = str(msg or "")
+    if _ENDPOINT_REJECT_RE.search(text):
+        return False
+    if _NOT_AUTH_CODES_RE.search(text):
+        return False
+    return bool(_AUTH_HINT_RE.search(text))
 
 
 @app.post("/v1/chat/completions")
@@ -387,7 +501,8 @@ async def chat_completions(request: Request):
             yield "data: [DONE]\n\n"
 
         if stream_auto:
-            return StreamingResponse(run_auto_stream(), media_type="text/event-stream",
+            return StreamingResponse(_tracked_sse(run_auto_stream()),
+                                     media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache",
                                               "X-Accel-Buffering": "no"})
         try:
@@ -417,7 +532,7 @@ async def chat_completions(request: Request):
         except Exception as e:
             logger.exception("provider %s 非流式失败", provider.name)
             msg = describe_net_exc(e, provider.name)[:300]
-            if "401" in msg or "token" in msg.lower():
+            if _looks_like_auth_error(msg):
                 return JSONResponse({"error": {"message": msg, "type": "auth_error"}},
                                     status_code=401)
             return JSONResponse({"error": {"message": msg, "type": "upstream_error"}},
@@ -438,7 +553,8 @@ async def chat_completions(request: Request):
         yield "data: [DONE]\n\n"
 
     if stream:
-        return StreamingResponse(run_stream(), media_type="text/event-stream",
+        return StreamingResponse(_tracked_sse(run_stream()),
+                                 media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
     return await run_non_stream()
@@ -516,7 +632,7 @@ async def anthropic_messages(request: Request):
                 ensure_ascii=False) + "\n\n"
 
     if stream:
-        return StreamingResponse(run_anthropic_stream(),
+        return StreamingResponse(_tracked_sse(run_anthropic_stream()),
                                  media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache",
                                           "X-Accel-Buffering": "no"})
@@ -624,9 +740,28 @@ def _run_gateway():
     heartbeat = None
     if "--from-broker" in sys.argv:
         def _on_broker_shutdown(msg):
-            logger.warning("[ipc] 收到 Broker 关闭指令: %s — 优雅退出中",
-                           (msg or {}).get("reason", ""))
-            server.should_exit = True
+            reason = (msg or {}).get("reason", "")
+            logger.warning(
+                "[ipc] 收到 Broker 关闭指令: %s — 等待 %d 个在途流结束(最多 %.0fs)后优雅退出",
+                reason, _ACTIVE_STREAMS, SHUTDOWN_DRAIN_SECONDS)
+
+            # 2026-12-30: 不再立刻 should_exit —— 在途的长任务流（Trae 自定义模型
+            # 一轮可达数十秒）先让它跑完，避免被半路掐断变成客户端「断联」。
+            # 上限 SHUTDOWN_DRAIN_SECONDS 小于 Broker 的优雅退出等待（15s），
+            # 保证进程能在 Broker 强杀前自行退出。
+            import threading
+
+            def _drain_and_exit():
+                deadline = time.time() + max(0.0, SHUTDOWN_DRAIN_SECONDS)
+                while time.time() < deadline and _ACTIVE_STREAMS > 0:
+                    time.sleep(0.3)
+                if _ACTIVE_STREAMS > 0:
+                    logger.warning("[ipc] 仍有 %d 个在途流，等待超时，继续退出",
+                                   _ACTIVE_STREAMS)
+                server.should_exit = True
+
+            threading.Thread(target=_drain_and_exit,
+                             name="gateway-drain", daemon=True).start()
         try:
             heartbeat = HeartbeatClient(role="gateway", port=PORT,
                                         on_shutdown=_on_broker_shutdown)

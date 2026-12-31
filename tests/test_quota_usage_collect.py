@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
@@ -429,6 +430,42 @@ class CodeArtsTokenRefreshTest(unittest.TestCase):
                                      'expiresAt': int(time.time()) + 3600})
         self.assertIsNone(used, '拿不到就必须是 None —— 0 会被看板当成「今天没消耗」')
         self.assertIn('expired', err)
+
+
+
+
+class TestDevecoQuotaCollector(unittest.TestCase):
+    """DevEco 走同一个快照差值口径：used 来自 queryUsageQuota 的 userHourly 去重值。"""
+
+    def test_deveco_used_dedupes_shared_pool(self):
+        fake = {"hourly": {"enabled": True, "used": 123.0, "total": 500000000,
+                           "remaining": 499999877}, "weekly": {"enabled": False}}
+        with unittest.mock.patch.object(U, "_providers_module") as pm:
+            pm.return_value.fetch_quota.return_value = (fake, "")
+            used, err = U._deveco_used({"uid": "u1"})
+        self.assertEqual(err, "")
+        self.assertEqual(used, 123.0)
+
+    def test_deveco_used_disabled(self):
+        fake = {"hourly": {"enabled": False}, "weekly": {"enabled": False}}
+        with unittest.mock.patch.object(U, "_providers_module") as pm:
+            pm.return_value.fetch_quota.return_value = (fake, "")
+            used, err = U._deveco_used({"uid": "u1"})
+        self.assertIsNone(used)
+        self.assertIn("userHourly", err)
+
+    def test_deveco_used_error(self):
+        with unittest.mock.patch.object(U, "_providers_module") as pm:
+            pm.return_value.fetch_quota.return_value = (None, "network down")
+            used, err = U._deveco_used({"uid": "u1"})
+        self.assertIsNone(used)
+        self.assertEqual(err, "network down")
+
+    def test_collect_quota_channels_includes_deveco(self):
+        import inspect
+        src = inspect.getsource(U.collect_quota_channels)
+        self.assertIn("'deveco'", src)
+        self.assertIn("_deveco_used", src)
 
 
 if __name__ == '__main__':

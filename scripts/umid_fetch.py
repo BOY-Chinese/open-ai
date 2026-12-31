@@ -46,6 +46,22 @@ import sys
 import tarfile
 import io
 
+# 2026-12-31: 忽略残留的环境变量代理 (见 app_paths)。
+try:
+    import app_paths as _ap
+    _ap.ensure_direct_connect()
+except Exception:  # noqa: BLE001
+    # 源码态单独运行 (`python scripts/umid_fetch.py`) 时 sys.path[0] 只有
+    # scripts/, 先把安装根补上再重试一次 (打包态 app_paths 随 exe 提供)。
+    try:
+        _oa_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _oa_root not in sys.path:
+            sys.path.insert(0, _oa_root)
+        import app_paths as _ap2
+        _ap2.ensure_direct_connect()
+    except Exception:  # noqa: BLE001 — 单独运行时 app_paths 缺失也不影响主流程
+        pass
+
 # ── npm 源 ──────────────────────────────────────────────────────────
 # 官方源是**唯一权威**：镜像源的数据必须与它逐字一致才采用。
 NPM_AUTHORITY = "https://registry.npmjs.org"

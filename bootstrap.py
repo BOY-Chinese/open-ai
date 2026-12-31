@@ -32,6 +32,7 @@ import ctypes
 import subprocess
 
 import app_paths
+app_paths.ensure_direct_connect()   # 忽略环境里失效的代理 (见 app_paths)
 BASE = app_paths.ROOT          # 安装根 (打包态 = exe 所在目录)
 sys.path.insert(0, BASE)
 sys.path.insert(0, app_paths.SCRIPTS_DIR)
@@ -226,9 +227,41 @@ def _wait_jobs_gone(names, timeout=12.0):
     return leftover
 
 
+def _wait_gateway_idle(timeout=60.0):
+    """停止/重启前等在途流式请求结束。
+
+    2026-12-30: Trae 把网关当自定义模型跑长任务时，单轮流式请求可达数十秒；
+    以前 stop/restart 立刻关监听端口 → 在途/紧随其后的一步直接 connection
+    refused（Trae 报 code=-102，整轮长任务失败）。这里先轮询网关 `/` 暴露的
+    activeStreams，等它归零（有上限，默认 60s，可用 OPENAI_STOP_DRAIN_SECONDS
+    调整）再走关闭流程；网关不在/取不到字段直接跳过，绝不阻塞停止。
+    """
+    import urllib.request
+    deadline = time.time() + max(0.0, timeout)
+    notified = False
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen('http://127.0.0.1:8000/', timeout=1.5) as r:
+                data = json.loads(r.read().decode('utf-8', 'replace'))
+                n = int(data.get('activeStreams') or 0)
+        except Exception:
+            return
+        if n <= 0:
+            return
+        if not notified:
+            print('[stop] 网关有 %d 个在途流式请求（长任务进行中），等待其结束再关闭...' % n)
+            notified = True
+        time.sleep(0.5)
+    print('[stop] 等待在途流超时，继续关闭')
+
+
 def cmd_stop():
     _console_utf8()
     print('[stop] 开始优雅关闭...')
+    try:
+        _wait_gateway_idle(float(os.environ.get('OPENAI_STOP_DRAIN_SECONDS', '60') or 60))
+    except Exception as e:
+        print('[stop] 等待在途流阶段异常(忽略): %s' % e)
     # 0) 优雅协议: 连入管道请求 Broker 广播 shutdown (子进程自行清理退出)
     try:
         c = ipc.PipeClient(timeout=3.0)

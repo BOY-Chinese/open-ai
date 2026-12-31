@@ -60,6 +60,7 @@ except Exception:
 # ★ 同 credits_api: 打包态 __file__ 相对路径会跟着 CWD 走, 必须钉死安装根。
 try:
     import app_paths as _ap
+    _ap.ensure_direct_connect()   # 忽略环境变量里失效的代理 (见 app_paths)
     OPENAI_CFG = _ap.CONFIG_PATH
 except Exception:  # 源码态单独运行的兜底
     HERE = os.path.dirname(os.path.abspath(__file__))

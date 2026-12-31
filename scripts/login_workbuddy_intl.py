@@ -70,6 +70,7 @@ except Exception:
 # ★ 打包态 __file__ 是相对路径, abspath 跟着 CWD 走 —— 钉死安装根。
 try:
     import app_paths as _ap
+    _ap.ensure_direct_connect()   # 忽略环境变量里失效的代理 (见 app_paths)
     OPENAI_CFG = _ap.CONFIG_PATH
     # ★ 便携版把 Playwright 浏览器内嵌在 <root>\ms-playwright, 必须指路 ——
     #   否则 Playwright 认为「浏览器未安装」, 启动失败后静默降级到系统 Edge,

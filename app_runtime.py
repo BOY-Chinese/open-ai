@@ -33,6 +33,7 @@ import subprocess
 import threading
 
 import app_paths
+app_paths.ensure_direct_connect()   # 忽略环境里失效的代理 (见 app_paths)
 BASE = app_paths.ROOT          # 安装根; 打包态判定的唯一来源见 app_paths.py
 sys.path.insert(0, BASE)
 

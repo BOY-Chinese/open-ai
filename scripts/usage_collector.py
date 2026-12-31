@@ -30,6 +30,7 @@ TRAE + WorkBuddy 逐笔消耗流水 · 自动采集与本地流水库
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 import sqlite3
@@ -48,10 +49,21 @@ except Exception:
 # ★ 同 credits_api: 打包态 __file__ 相对路径会跟着 CWD 走, 必须钉死安装根。
 try:
     import app_paths as _ap
+    _ap.ensure_direct_connect()   # 忽略环境变量里失效的代理 (见 app_paths)
     OPENAI_CFG = _ap.CONFIG_PATH
     DB_PATH = os.path.join(_ap.DATA_DIR, 'usage_history.db')
     LOG_PATH = os.path.join(_ap.LOGS_DIR, 'collector.log')
 except Exception:  # 源码态单独运行的兜底
+    try:
+        # 源码态单独运行 (python scripts/xxx.py) 时 sys.path[0] 只有 scripts/,
+        # 这里把安装根补进来后再 import app_paths (只需直连, 其余仍走下面兜底)。
+        _oa_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _oa_root not in sys.path:
+            sys.path.insert(0, _oa_root)
+        import app_paths as _ap
+        _ap.ensure_direct_connect()
+    except Exception:  # noqa: BLE001
+        pass
     BASE = os.path.dirname(os.path.abspath(__file__))
     OPENAI_CFG = os.path.join(BASE, '..', 'config.json')
     DB_PATH = os.path.join(BASE, '..', 'data', 'usage_history.db')
@@ -86,6 +98,12 @@ WB_DEFAULT_SPEC = WB_SPEC_BY_PLATFORM['workbuddy']
 COLLECT_INTERVAL = 5 * 60          # 采集周期: 5 分钟 (daemon 与 GUI 页面刷新同节奏)
 WINDOW_DAYS = 3                    # 每轮回看窗口 (天): 周期 5min << 3d, 覆盖停机补漏
 RETENTION_DAYS = 31                # 本地缓存保留 1 个月 (master 指定)
+
+# agent-v3 逐轮结算落盘 (trae/server.js 写入) 与采集游标。
+# 上游 query_user_usage_group_by_session 不含 create_agent_task 轮次，
+# 因此 Node 后端在每轮结束后用 get_session_usage(session_id) 回查并追加到 JSONL。
+TRAE_AGENT_USAGE_SPOOL = os.path.join(os.path.dirname(DB_PATH), 'trae_agent_usage.jsonl')
+TRAE_AGENT_USAGE_OFFSET = TRAE_AGENT_USAGE_SPOOL + '.offset'
 
 # ---- Loomy 采集 (本账号凭据, 台账接口) ----
 # 消耗/获取统一走 loomyad.xunfei.cn 的 /api/v1/points/records 逐条台账:
@@ -452,6 +470,86 @@ def collect_trae(conn, cfg, collected_at, window_days=WINDOW_DAYS):
         added_total += added
         msgs.append(f'trae[{uid}]: 抓到 {len(items)} 条, 新增 {added} 条' + (f' (警告: {err})' if err else ''))
     return '; '.join(msgs) or 'trae: 完成'
+
+
+def collect_trae_agent_spool(conn, collected_at):
+    """读取 agent-v3 逐轮结算 JSONL (从上次游标继续) 并入库。
+
+    只处理完整行；文件被截断/轮转时游标归零重读（DB 按 session_id 幂等去重）。
+    返回给 collect_all 的摘要消息。
+    """
+    if not os.path.isfile(TRAE_AGENT_USAGE_SPOOL):
+        return 'trae[agent-v3]: 无待入库记录'
+    saved = {}
+    try:
+        with open(TRAE_AGENT_USAGE_OFFSET, encoding='utf-8') as f:
+            txt = (f.read() or '').strip()
+        try:
+            saved = json.loads(txt) if txt.startswith('{') else {'offset': int(txt or 0)}
+        except Exception:
+            saved = {}
+    except Exception:
+        saved = {}
+    offset = int(saved.get('offset') or 0)
+    old_head = str(saved.get('head') or '')
+    try:
+        with open(TRAE_AGENT_USAGE_SPOOL, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(0)
+            # 轮转/截断后即使新文件更长，开头内容也已变化：用首段 sha1 识别并归零游标。
+            cur_head = hashlib.sha1(f.read(min(128, offset))).hexdigest() if offset else ''
+            if size < offset or (old_head and cur_head != old_head):
+                offset = 0
+            f.seek(offset)
+            raw = f.read()
+    except Exception as e:
+        return f'trae[agent-v3]: 读取 spool 失败 {str(e)[:100]}'
+    end = raw.rfind(b'\n')
+    if end < 0:
+        return 'trae[agent-v3]: 无新记录'
+    chunk = raw[:end + 1]
+    new_offset = offset + end + 1
+    rows, bad = [], 0
+    for line in chunk.decode('utf-8', 'replace').splitlines():
+        try:
+            rec = json.loads(line)
+        except Exception:
+            bad += 1
+            continue
+        sid = str(rec.get('session_id') or '').strip()
+        uid = str(rec.get('uid') or '').strip()
+        if not sid or not uid:
+            bad += 1
+            continue
+        transport = str(rec.get('source') or 'agent-v3')
+        extra = {
+            'transport': transport,
+            'conversation_id': rec.get('conversation_id') or '',
+            'credits_by_source': rec.get('credits_by_source'),
+        }
+        rows.append((
+            'trae', uid, sid, int(rec.get('ts') or 0),
+            str(rec.get('model') or ''), _f(rec.get('credits')), 0.0,
+            int(rec.get('input_token') or 0), int(rec.get('output_token') or 0),
+            int(rec.get('cache_read_token') or 0) + int(rec.get('cache_write_token') or 0),
+            transport, sid, str(rec.get('preview') or '')[:120],
+            json.dumps(extra, ensure_ascii=False), collected_at,
+        ))
+    added, _n = db_upsert(conn, rows)
+    try:
+        with open(TRAE_AGENT_USAGE_SPOOL, 'rb') as f:
+            new_head = hashlib.sha1(f.read(min(128, new_offset))).hexdigest()
+        tmp = TRAE_AGENT_USAGE_OFFSET + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'offset': new_offset, 'head': new_head}, f)
+        os.replace(tmp, TRAE_AGENT_USAGE_OFFSET)
+    except Exception:
+        pass
+    msg = f'trae[agent-v3]: 收到 {len(rows)} 条, 新增 {added} 条'
+    if bad:
+        msg += f', 跳过 {bad} 行'
+    return msg
 
 
 # ============ WorkBuddy 系采集 (国内 / 国际 共用一套逻辑) ============
@@ -970,6 +1068,50 @@ def _codearts_used(acc):
     return float(stats.get('used') or 0), ''
 
 
+def _deveco_used(acc):
+    """DevEco 账号的**累计已用** token（当日窗口，00:00 归零）。返回 (used|None, err)。
+
+    数据源：`POST /sse/codeGenie/queryUsageQuota` 的 userHourly.usage 去重后的 used
+    （上游按模型展开同一份账号级共享池，不能逐模型相加）。口径同 Qoder / CodeArts：
+    按快照差值入账；池子在零点重置导致 used 变小 → quota_day_row 自动重新基线。
+    """
+    try:
+        dv = _providers_module('deveco')
+    except Exception as e:  # noqa: BLE001
+        return None, f'deveco 模块不可用: {str(e)[:120]}'
+    try:
+        quota, err = dv.fetch_quota(acc)
+    except Exception as e:  # noqa: BLE001
+        return None, f'quota 查询异常: {str(e)[:120]}'
+    if not quota:
+        return None, err or 'queryUsageQuota 无响应'
+    hourly = quota.get('hourly') or {}
+    if not hourly.get('enabled'):
+        return None, 'userHourly 未启用'
+    return float(hourly.get('used') or 0), ''
+
+
+def _joycode_used(acc):
+    """JoyCode 账号的**套餐积分累计已用**。返回 (used|None, err)。
+
+    数据源：POST /api?functionId=get_newpoint_ide 的 data.usageItems
+    （seat-package 的 used）。口径同其它配额通道：按快照差值入账；
+    套餐重置导致 used 变小 → quota_day_row 自动重新基线。
+    """
+    try:
+        jc = _providers_module('joycode')
+    except Exception as e:  # noqa: BLE001
+        return None, f'joycode 模块不可用: {str(e)[:120]}'
+    try:
+        used, err = jc.usage_used(acc)
+    except Exception as e:  # noqa: BLE001
+        return None, f'积分查询异常: {str(e)[:120]}'
+    if used is None:
+        return None, err or 'get_newpoint_ide 无响应'
+    return float(used), ''
+
+
+
 def quota_day_row(conn, platform, uid, used_now, collected_at, extra=None):
     """把「累计已用」换算成**当天**的一条 usage 行（幂等）。返回 row 或 None。
 
@@ -1072,8 +1214,14 @@ def _collect_quota_channel(conn, cfg, collected_at, platform, seg_key, used_fn):
         had_base = conn.execute(
             'SELECT 1 FROM quota_snapshot WHERE platform=? AND uid=? AND day=?',
             (platform, uid, day)).fetchone() is not None
-        row = quota_day_row(conn, platform, uid, used, collected_at,
-                            extra={'realm': acc.get('realm') or ''})
+        q_extra = {'realm': acc.get('realm') or ''}
+        if platform == 'deveco':
+            # usage.credits 对 DevEco 存的是原始 token 增量（快照差值不受展示换算影响）；
+            # credits_api 读取/聚合时按 500 积分 = 5 亿 tokens（1 积分 = 100 万 tokens）
+            # 折成积分给看板/账号页。extra 留原始口径便于核对。
+            q_extra['unit'] = 'tokens'
+            q_extra['tokenUsed'] = float(used)
+        row = quota_day_row(conn, platform, uid, used, collected_at, extra=q_extra)
         if row is None:
             if had_base:
                 nod += 1
@@ -1110,6 +1258,18 @@ def collect_quota_channels(conn, cfg, collected_at):
                                            'codearts', 'codearts', _codearts_used))
     except Exception as e:  # noqa: BLE001
         msgs.append(f'codearts: 采集异常 {str(e)[:120]}')
+    # 2026-12 新增 DevEco Code：每日 token 池的累计已用快照差值
+    try:
+        msgs.append(_collect_quota_channel(conn, cfg, collected_at,
+                                           'deveco', 'deveco', _deveco_used))
+    except Exception as e:  # noqa: BLE001
+        msgs.append(f'deveco: 采集异常 {str(e)[:120]}')
+    # 2026-12 新增 JoyCode：套餐积分累计已用快照差值
+    try:
+        msgs.append(_collect_quota_channel(conn, cfg, collected_at,
+                                           'joycode', 'joycode', _joycode_used))
+    except Exception as e:  # noqa: BLE001
+        msgs.append(f'joycode: 采集异常 {str(e)[:120]}')
     return msgs
 
 
@@ -1135,6 +1295,7 @@ def collect_all(window_days=WINDOW_DAYS):
     try:
         db_init(conn)
         msgs = [collect_trae(conn, cfg, collected_at, window_days)]
+        msgs.append(collect_trae_agent_spool(conn, collected_at))
         msgs.extend(collect_all_workbuddy(conn, cfg, collected_at, window_days))
         msgs.append(collect_loomy(conn, cfg, collected_at, window_days))
         # ★ 2026-11-11：台账冰冻期的估算兜底（写 platform=loomy_est，独立不混算）

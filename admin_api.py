@@ -259,6 +259,10 @@ CHANNEL_TO_PROVIDER = {
     "QoderCN": "qoder_cn",
     "QoderIntl": "qoder_intl",
     "CodeArts": "codearts",
+    # 2026-12 新增：华为 DevEco Code（CodeGenie 内置模型，dv- 前缀）
+    "Deveco": "deveco",
+    # 2026-12 新增：京东 JoyCode（彩网关，jc- 前缀）
+    "JoyCode": "joycode",
 }
 
 # 通道键（对外） → 流水库 gain/usage 表的 platform 键
@@ -279,6 +283,10 @@ CHANNEL_TO_PLATFORM = {
     "QoderCN": "qoder_cn",
     "QoderIntl": "qoder_intl",
     "CodeArts": "codearts",
+    # 2026-12 新增：DevEco Code（每日 5 亿 token 共享池，无签到/无积分）
+    "Deveco": "deveco",
+    # 2026-12 新增：京东 JoyCode（套餐积分，无签到）
+    "JoyCode": "joycode",
 }
 
 # 周视图（/credits/week）每日堆叠柱的**通道骨架**。
@@ -310,6 +318,8 @@ PROVIDER_TO_CHANNEL = {
     "qoder-intl": "QoderIntl",
     "qoderintl": "QoderIntl",
     "codearts": "CodeArts",
+    "deveco": "Deveco",
+    "joycode": "JoyCode",
 }
 
 # 归一化：把任何来源的通道写法收敛到对外值
@@ -335,6 +345,15 @@ CHANNEL_ALIASES = {
     "codearts": "CodeArts",
     "ca": "CodeArts",
     "huawei": "CodeArts",
+    # 2026-12 新增 DevEco Code（dv- 前缀）
+    "deveco": "Deveco",
+    "deveco_code": "Deveco",
+    "deveco-code": "Deveco",
+    "dv": "Deveco",
+    # 2026-12 新增 JoyCode（jc- 前缀）
+    "joycode": "JoyCode",
+    "joycode_desktop": "JoyCode",
+    "jc": "JoyCode",
 }
 
 
@@ -357,6 +376,8 @@ CHANNEL_PREFIX = {
     "QoderCN": "qdc-",
     "QoderIntl": "qd-",
     "CodeArts": "ca-",
+    "Deveco": "dv-",
+    "JoyCode": "jc-",
 }
 
 # Loomy 历史前缀（v3.0 对外名），请求与倍率匹配仍兼容
@@ -438,8 +459,10 @@ def _account_status(acc: dict) -> str:
     # 顶层没有 accessToken —— 不单列的话账号页会把登录成功的账号判成「断连」。
     cred = acc.get("credentials") or {}
     has_cred = bool(acc.get("token") or acc.get("accessToken")
+                    or acc.get("jwtToken")
                     or acc.get("refreshToken") or acc.get("cookie")
                     or acc.get("session") or acc.get("cookies")
+                    or acc.get("ptKey")
                     or (cred.get("accessKeyId") and cred.get("secretAccessKey"))
                     or acc.get("personalToken"))
     return "enabled" if has_cred else "disconnected"
@@ -510,6 +533,8 @@ _PROVIDER_INSTANCE_KEYS = {
     "qoder_cn": "qoder-cn",
     "qoder_intl": "qoder-intl",
     "codearts": "codearts",
+    "deveco": "deveco",
+    "joycode": "joycode",
     "workbuddy": "workbuddy",
     "workbuddy_intl": "workbuddy-intl",
     "loomy": "loomy",
@@ -689,12 +714,16 @@ _CHANNEL_DOWN_DETAIL = {
     "QoderCN": "Qoder 国内版通道未加载（provider 未注册；请确认已添加账号后重启网关）",
     "QoderIntl": "Qoder 国际版通道未加载（provider 未注册；请确认已添加账号后重启网关）",
     "CodeArts": "CodeArts 通道未加载（provider 未注册；请确认已添加账号后重启网关）",
+    "Deveco": "DevEco Code 通道未加载（provider 未注册；请确认已添加账号后重启网关）",
+    "JoyCode": "JoyCode 通道未加载（provider 未注册；请确认已添加账号后重启网关）",
 }
 _CHANNEL_INVALID_DETAIL = {
     "Trae": "账号已失效(Trae 运行态; 可试「重新连接」)",
     "QoderCN": "登录态已失效（凭据被 Qoder 拒绝，请重新添加账号）",
     "QoderIntl": "登录态已失效（凭据被 Qoder 拒绝，请重新添加账号）",
     "CodeArts": "凭据已失效（STS 临时凭证被华为云拒绝，请重新添加账号）",
+    "Deveco": "登录态已失效（华为账号凭据被 DevEco 拒绝，请重新添加账号）",
+    "JoyCode": "登录态已失效（京东账号凭据被 JoyCode 拒绝，请重新通过浏览器登录添加 JoyCode 账号）",
 }
 
 
@@ -898,6 +927,10 @@ def _signin_targets(channel: str | None, signin: dict) -> dict:
             continue
         seg = prov.get(pkey) or {}
         accounts = seg.get("accounts") or []
+        # DevEco / JoyCode 没有签到/领券动作：额度是登录即得的池子，
+        # 自然日 00:00 或套餐周期重置；这里不产生 pending，也不触发 --new-only/wb-only。
+        if ch in ("Deveco", "JoyCode"):
+            continue
         if ch == "Loomy":
             # Loomy 的补领挂在 --wb-only 里（见 signin_all.main 的 Loomy 补签段），
             # 按手机号合并行判定，与界面行 id 对齐。
@@ -1322,6 +1355,35 @@ async def refresh_account_credits(payload: dict = Body(default={})):
                             continue
                         result[aid] = {"credits": float(g or 0),
                                        "workCredits": float(w or 0)}
+                    elif ch == "Deveco":
+                        # DevEco：每日 token 共享池的剩余量，按 **500 积分 = 5 亿 tokens**
+                        # 折成积分显示（满池 500 积分）。读不到时 credits=None（显示「—」），
+                        # 绝不伪造 0。
+                        from providers import deveco as _dv  # type: ignore
+                        credits_val, _work_val, dv_err = _dv.fetch_balances(acc)
+                        if credits_val is None:
+                            if dv_err:
+                                errors.append(f"{aid}: {dv_err}")
+                            result[aid] = {"credits": None, "workCredits": 0.0,
+                                           "error": str(dv_err or "额度未知")[:200]}
+                            continue
+                        if dv_err:
+                            errors.append(f"{aid}: {dv_err}")
+                        result[aid] = {"credits": float(credits_val), "workCredits": 0.0}
+                    elif ch == "JoyCode":
+                        # JoyCode：套餐积分来自 get_newpoint_ide 的 usageItems
+                        # （seat-package 的 remain）。读不到时 credits=None，不伪造 0。
+                        from providers import joycode as _jc  # type: ignore
+                        credits_val, _work_val, jc_err = _jc.fetch_balances(acc)
+                        if credits_val is None:
+                            if jc_err:
+                                errors.append(f"{aid}: {jc_err}")
+                            result[aid] = {"credits": None, "workCredits": 0.0,
+                                           "error": str(jc_err or "额度未知")[:200]}
+                            continue
+                        if jc_err:
+                            errors.append(f"{aid}: {jc_err}")
+                        result[aid] = {"credits": float(credits_val), "workCredits": 0.0}
                     elif ch in ("QoderCN", "QoderIntl", "CodeArts"):
                         # 2026-10 新增三通道：余额直接问上游（COSY / AK-SK 签名），
                         # 不经过 account_manager（它只认识旧的三家）
@@ -1476,6 +1538,10 @@ async def launch_login(payload: dict = Body(default={})):
         "QoderCN": "login_qoder.py",
         "QoderIntl": "login_qoder.py",
         "CodeArts": "login_codearts.py",
+        # 2026-12 新增 DevEco Code：浏览器华为账号 OAuth（也可手工跑 --import-local）
+        "Deveco": "login_deveco.py",
+        # 2026-12 JoyCode：浏览器登录（官方登录页 + 本地回环回调；本机 auth.json 导入已移除）
+        "JoyCode": "login_joycode.py",
     }
     if channel not in allowed:
         raise HTTPException(status_code=400, detail=f"未知通道 {channel}")
@@ -1581,7 +1647,9 @@ async def login_log(channel: str, offset: int = 0, maxBytes: int = 131072):
         if proc is not None and not running:
             if _LOGIN_PROCS.pop(channel, None) is not None and exit_code == 0:
                 pkey = {"Trae": "trae", "WorkBuddy": "workbuddy",
-                        "WorkBuddy_IE": "workbuddy_intl"}.get(channel)
+                        "WorkBuddy_IE": "workbuddy_intl",
+                        "Deveco": "deveco",
+                        "JoyCode": "joycode"}.get(channel)
                 if pkey == "trae":
                     # trae 的 invalid 在 node 进程里，走它的重连端点清牌
                     try:
@@ -1642,8 +1710,11 @@ async def refresh_accounts(payload: dict = Body(default={})):
         "QoderCN": ["qoder_cn"],
         "QoderIntl": ["qoder_intl"],
         "CodeArts": ["codearts"],
+        "Deveco": ["deveco"],
+        "JoyCode": ["joycode"],
     }.get(channel or "", ["loomy", "workbuddy", "workbuddy_intl",
-                            "qoder_cn", "qoder_intl", "codearts"])
+                            "qoder_cn", "qoder_intl", "codearts", "deveco",
+                            "joycode"])
     for _pkey in targets:
         _clear_channel_runtime(_pkey)
     data = await list_accounts(channel)
@@ -1702,7 +1773,8 @@ async def reconnect_accounts(payload: dict = Body(default={})):
         #   行为一致。
         inproc_cleared: dict = {}
         for _pkey in ("loomy", "workbuddy", "workbuddy_intl",
-                       "qoder_cn", "qoder_intl", "codearts"):
+                       "qoder_cn", "qoder_intl", "codearts", "deveco",
+                       "joycode"):
             inproc_cleared[_pkey] = _clear_channel_runtime(_pkey)
 
         return {"ok": True, "started": True, "pid": proc.pid,
@@ -1936,7 +2008,8 @@ def _model_rates() -> dict:
     except Exception:  # noqa: BLE001
         providers = {}
     for pkey, channel in (("qoder-cn", "QoderCN"), ("qoder-intl", "QoderIntl"),
-                          ("codearts", "CodeArts")):
+                          ("codearts", "CodeArts"), ("deveco", "Deveco"),
+                          ("joycode", "JoyCode")):
         prov = providers.get(pkey)
         fn = getattr(prov, "rate_table", None) if prov is not None else None
         if fn is None:
@@ -2058,7 +2131,8 @@ async def refresh_models(payload: dict = Body(default={})):
         trae_prov = providers.get("trae")
         if trae_prov is not None and getattr(trae_prov, "base_url", None):
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
+                # trust_env=False: 不走残留的环境变量代理 (见 app_paths.ensure_direct_connect)
+                async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
                     await client.post(f"{trae_prov.base_url.rstrip('/')}/admin/reconnect")
             except Exception as e:  # noqa: BLE001
                 logger.warning("trae reconnect 预热失败 (继续刷新): %s", e)

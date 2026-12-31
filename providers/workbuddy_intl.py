@@ -52,6 +52,8 @@ INTL_DEFAULT_MODEL = "deepseek-v4.1-flash"
 # 客户端叫法 -> 上游模型名
 INTL_MODEL_ALIASES = {
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
+    # 付费变体（x0.11 credits）：free 版 daily TPD(6004) 用尽后的自动回退目标
+    "deepseek-v4.1-flash-sg": "deepseek-v4.1-flash-sg",
     "deepseek-v4.1": "deepseek-v4.1-flash",
     "deepseek-flash": "deepseek-v4.1-flash",
     "deepseek-chat": "deepseek-v4.1-flash",
@@ -108,6 +110,13 @@ def _intl_headers(account: dict, body: bytes = b"") -> dict:
 
 class WorkBuddyIntlProvider(WorkBuddyProvider):
     name = "workbuddy-intl"
+    # 2026-12-30: 国际版 deepseek-v4.1-flash 是限时免费模型（credits x0.00），
+    # 每日 TPD(6004) 用尽后自动回退到同目录付费变体 deepseek-v4.1-flash-sg。
+    # hy4.1-flash 同为免费模型，额度用尽回退 hy4.1-flash-paid。
+    _QUOTA_FALLBACK_MODELS = {
+        "deepseek-v4.1-flash": "deepseek-v4.1-flash-sg",
+        "hy4.1-flash": "hy4.1-flash-paid",
+    }
 
     def __init__(self, cfg: dict):
         cfg = dict(cfg)
@@ -324,7 +333,7 @@ class WorkBuddyIntlProvider(WorkBuddyProvider):
                             "content": "You are a helpful assistant."}, *messages]
         return out
 
-    def _to_body(self, body: dict) -> dict:
+    def _build_up_body(self, body: dict) -> dict:
         """构造上游请求体 (模型名归一化 + 强制流式 + system 注入)。
 
         模型名先经本类 normalize_model 归一化: 基类 _to_upstream_body 用的是
@@ -335,6 +344,10 @@ class WorkBuddyIntlProvider(WorkBuddyProvider):
             body["model"] = self.normalize_model(body["model"])
         up = _to_upstream_body(body, self.default_model, self.aliases)
         return self._inject_system(up)
+
+    # 兼容旧内部调用名
+    def _to_body(self, body: dict) -> dict:
+        return self._build_up_body(body)
 
     # ---------- 上游请求 ----------
     async def _request_upstream(self, up_body: dict, account: dict,
@@ -356,36 +369,3 @@ class WorkBuddyIntlProvider(WorkBuddyProvider):
             if await self._refresh_token(account, force=True):
                 return await self._request_upstream(up_body, account, retried=True)
         return resp
-
-    async def _chat_events(self, body: dict, account: dict):
-        """与国内版一致, 使用国际版请求体构造 (含 system 注入)。"""
-        up_body = self._to_body(body)
-        resp = await self._request_upstream(up_body, account)
-        if resp is None:
-            raise RuntimeError("workbuddy-intl 上游请求失败")
-        if resp.status_code != 200:
-            err_text = (await resp.aread()).decode("utf-8", errors="replace")
-            await resp.aclose()
-            if resp.status_code in (401, 403):
-                # 首发被拒且刷新重试仍被拒 → 凭据已被上游判死, 沉淀运行态
-                self._health.mark_invalid(
-                    account.get("userId"),
-                    reason=f"chat 被拒 HTTP {resp.status_code} (含刷新重试)")
-            # ★ 与国内版同款 (2026-10-27): 落盘被拒请求体 + 放宽错误截断,
-            #   便于定位「渠道校验」命中的是哪句提示词。
-            _dump_rejected(resp.status_code, err_text, up_body)
-            raise RuntimeError(
-                f"workbuddy-intl upstream HTTP {resp.status_code}: {err_text[:1500]}")
-        self._health.mark_ok(account.get("userId"))
-        try:
-            async for line in resp.aiter_lines():
-                obj = _parse_sse_line(line)
-                if obj:
-                    yield obj
-        except Exception as e:  # noqa: BLE001
-            # 同国内版 (2026-10-04): 裸 httpx.ReadError 的 str() 为空,
-            # 客户端只能看到 {"message":""}; 包一层语义说明便于排查。
-            raise RuntimeError(
-                describe_net_exc(e, "workbuddy-intl 流式传输中断")) from e
-        finally:
-            await resp.aclose()

@@ -17,8 +17,9 @@ const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { randomUUID } = require('crypto');
+const { randomUUID, createHash } = require('crypto');
 const agentV3 = require('./agent_v3');
+const agentV5 = require('./agent_v5');
 
 // IPC 常量 (Broker 托管模式; 详细协议见 ../ipc.py 头注释)
 const PIPE_NAME = '\\\\.\\pipe\\open-ai.broker';
@@ -27,6 +28,10 @@ const PIPE_NAME = '\\\\.\\pipe\\open-ai.broker';
 const OPENAI_CFG_PATH = path.join(__dirname, '..', 'config.json');
 const openaiCfg = JSON.parse(fs.readFileSync(OPENAI_CFG_PATH, 'utf-8'));
 const CFG = (openaiCfg.providers && openaiCfg.providers.trae) || {};
+// Trae 每轮消费的本地落盘：上游 query_user_usage_group_by_session 流水不含
+// agent-v3 / v5 轮次，必须由这里按 session_id 回查 get_session_usage 后追加，
+// usage_collector.py 再增量入库供积分看板展示。
+const AGENT_USAGE_SPOOL = path.join(__dirname, '..', 'data', 'trae_agent_usage.jsonl');
 
 // ======================= 网络栈加载: 优先自带 lib, 回退本机 TRAE =======================
 // 自带模式: open-ai/trae/lib/ 目录 (sscronet.dll + @aha-kit/net), 无需本机安装 TRAE
@@ -74,7 +79,7 @@ let ACCOUNTS = (CFG.accounts && CFG.accounts.length > 0)
 const SWITCH_EVERY = CFG.switchEvery || 10;
 let globalCallCount = 0;
 
-function pickAccount() {
+function validAccounts() {
   // 每次请求都从 config.json 实时读取账号启用状态，确保 GUI 切换立即生效
   try {
     const cfg = JSON.parse(fs.readFileSync(OPENAI_CFG_PATH, 'utf-8'));
@@ -93,10 +98,31 @@ function pickAccount() {
   if (valid.length === 0) {
     throw new Error('TRAE 账号池为空或全部已失效, 请在 open-ai 桌面端「账号管理」页重新连接或添加账号');
   }
+  return valid;
+}
+
+function pickAccount() {
+  const valid = validAccounts();
   const idx = Math.floor(globalCallCount / SWITCH_EVERY) % valid.length;
   globalCallCount++;
   const acc = valid[idx];
   return { idx, acc };
+}
+
+/**
+ * v5 服务端续轮按账号隔离（context_id 属于上游账号）：同一会话已有
+ * context_id 时优先复用原账号，避免轮询切号导致续轮失效、全量重放。
+ */
+function pickAccountForSession(sessionKey, modelKey) {
+  try {
+    const st = agentV5.findSessionBySession(sessionKey, modelKey);
+    if (st && st.uid) {
+      const valid = validAccounts();
+      const idx = valid.findIndex(a => String(a.uid) === String(st.uid));
+      if (idx >= 0) return { idx, acc: valid[idx] };
+    }
+  } catch { /* 回退常规轮询 */ }
+  return pickAccount();
 }
 
 // ======================= 账号健康检查 (启动 + 每小时) =======================
@@ -594,6 +620,80 @@ function hasModelVariant(name) {
   return /__(dev|max)$/i.test(String(name || ''));
 }
 
+function appendAgentUsage(rec) {
+  try {
+    fs.mkdirSync(path.dirname(AGENT_USAGE_SPOOL), { recursive: true });
+    fs.appendFileSync(AGENT_USAGE_SPOOL, JSON.stringify(rec) + '\n', 'utf-8');
+  } catch (e) {
+    console.warn('[trae-v3][usage] 写入本地流水失败:', (e && e.message) || e);
+  }
+}
+
+// 轮次结束后异步回查本轮结算（不阻塞给客户端的响应）。失败只记日志。
+async function recordAgentUsage(acc, configName, flat, task) {
+  const sessionId = String(task.session_id || '');
+  if (!sessionId) return;
+  const usage = await agentV3.waitSessionUsage(acc, sessionId, {
+    fetchImpl: ahaNet.fetch,
+    origin: agentV3.V3_ORIGIN,
+  });
+  if (!usage) {
+    console.warn(`[trae-v3][usage] uid=${acc.uid} session=${sessionId.slice(0, 8)} 未拿到结算记录`);
+    return;
+  }
+  const prompt = String((flat && flat.prompt) || '').slice(0, 200);
+  const rec = {
+    v: 1,
+    uid: String(acc.uid || ''),
+    session_id: sessionId,
+    conversation_id: String(task.conversation_id || ''),
+    model: usage.model_name || configName,
+    ts: Math.floor(Date.now() / 1000),
+    credits: Number(usage.credits) || 0,
+    credits_by_source: usage.credits_by_source || null,
+    input_token: Number(usage.input_token) || 0,
+    output_token: Number(usage.output_token) || 0,
+    cache_read_token: Number(usage.cache_read_token) || 0,
+    cache_write_token: Number(usage.cache_write_token) || 0,
+    preview: usage.preview || prompt,
+  };
+  appendAgentUsage(rec);
+  console.log(`[trae-v3][usage] uid=${rec.uid} session=${sessionId.slice(0, 8)} credits=${rec.credits}`);
+}
+
+// v5 轮次结算：v5 的 token_usage 不含 credits，但服务端下发的 info.session_id 可查
+// get_session_usage（实测 v5 也有结算记录）。异步回查后写 spool，由 usage_collector 入库。
+async function recordV5Usage(acc, configName, sessionId, conversationId, preview) {
+  if (!sessionId) return;
+  const usage = await agentV3.waitSessionUsage(acc, sessionId, {
+    fetchImpl: globalThis.fetch,
+    origin: agentV5.V5_ORIGIN,
+  });
+  if (!usage) {
+    console.warn(`[trae-v5][usage] uid=${acc.uid} session=${String(sessionId).slice(0, 8)} 未拿到结算记录`);
+    return;
+  }
+  const rec = {
+    v: 1,
+    uid: String(acc.uid || ''),
+    session_id: String(sessionId),
+    conversation_id: String(conversationId || ''),
+    model: usage.model_name || configName,
+    ts: Math.floor(Date.now() / 1000),
+    credits: Number(usage.credits) || 0,
+    credits_by_source: usage.credits_by_source || null,
+    input_token: Number(usage.input_token) || 0,
+    output_token: Number(usage.output_token) || 0,
+    cache_read_token: Number(usage.cache_read_token) || 0,
+    cache_write_token: Number(usage.cache_write_token) || 0,
+    preview: usage.preview || String(preview || '').slice(0, 200),
+    source: 'agent-v5',
+  };
+  appendAgentUsage(rec);
+  console.log(`[trae-v5][usage] uid=${rec.uid} session=${String(sessionId).slice(0, 8)} credits=${rec.credits}`);
+}
+
+
 // 把 error/done 先缓冲起来，给「模型名回退 / agent-v3 退路」留出判断空间。
 function makeBufferedHandlers(handlers) {
   const st = {
@@ -621,11 +721,499 @@ function makeBufferedHandlers(handlers) {
 
 const V3_RATE_LIMIT_RE = /exceeded the rate limit/i;
 
-// traeChat: 变体兜底 + 4011 时 agent-v3 退路
+// ===== 工具输出内容审查（Trae 上游对 tool 角色内容做风险评分）=====
+// 实测（2026-12-29）：同一段「反调试/红队/风控绕过」文本放 user 消息可通过，放 tool 角色即被
+// 回 4011（伪装成限流）；英文段、中文段单独都过，合在一起才触发 → 是评分累加，不是词表命中。
+// 对策：命中风险的 tool 输出在重试时脱敏成占位（保留「这里有输出、长度多少」），
+// 而不是把整段上下文砍掉。
+const TRAE_RISK_TOKENS = [
+  '反调试', '调试器', '逆向', '脱壳', '红队', '风控', '绕过', '破解', '注入', '抓包',
+  '劫持', '伪造', '指纹', '封号', '反检测', '免杀', '加壳', '内存漫游', '无痕',
+  'anti-debug', 'antidebug', 'hyperhide', 'ptrace', 'frida', 'xposed', 'hook',
+  'inject', 'bypass', 'crack', 'unpack', 'vmp', 'veh', 'setthreadcontext', 'sandbox escape',
+];
+const TRAE_RISK_THRESHOLD = Number(process.env.TRAE_RISK_THRESHOLD) || 3;
+
+function traeRiskScore(text) {
+  const low = String(text || '').toLowerCase();
+  let score = 0;
+  for (const t of TRAE_RISK_TOKENS) if (low.includes(t)) score++;
+  return score;
+}
+
+/** 把风险分超阈值的 tool 输出换成占位；返回新 messages（不改原对象）与脱敏条数。 */
+function redactRiskyToolOutputs(messages) {
+  if (!Array.isArray(messages)) return { messages, redacted: 0 };
+  let redacted = 0;
+  const out = messages.map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    const role = String(m.role || '').toLowerCase();
+    const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+    const score = traeRiskScore(text);
+    if (score < TRAE_RISK_THRESHOLD) return m;
+    if (role !== 'tool' && role !== 'assistant') return m;
+    redacted++;
+    return {
+      ...m,
+      content: `[上游内容审查拦截，已脱敏：原始输出 ${text.length} 字符（含敏感技术词 ${score} 处）]`,
+      ...(m.reasoning_content ? { reasoning_content: '[已脱敏]' } : {}),
+    };
+  });
+  return { messages: out, redacted };
+}
+
+function clientSafeError(msg) {
+  return String(msg || '')
+    .replace(/\bHTTP\s+(?:401|403)\b/gi, '上游拒绝该请求')
+    .replace(/\b(?:401|403)\b/g, '拒绝')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+
+// 2026-12-30: Trae CN 官方客户端聊天主通道是 /api/agent/v5/generate（明文 JSON，
+// Max 模式 mode_type=2 自报 936k 窗口、单条消息上限 ~1.3MB）。默认优先走 v5，
+// 首字节前失败再退回旧 llm_utils_chat / agent-v3 链路。
+// 环境变量: TRAE_V5_DISABLE=1 关闭 v5; TRAE_V5_MAX_MODE=0 关闭 Max 模式。
+const V5_DISABLE = /^(1|true|yes|on)$/i.test(String(process.env.TRAE_V5_DISABLE || ''));
+const V5_MAX_MODE = !/^(0|false|no|off)$/i.test(String(process.env.TRAE_V5_MAX_MODE || '1'));
+const EMU_CORRECTIVE = 'Your previous reply could not be delivered: native function calling and '
+  + 'ToolSearch/DeferExecuteTool are unavailable on this client. Every client tool is already '
+  + 'listed in CLIENT_TOOLS.md with its full schema. To call a tool, reply with plain text only '
+  + 'and one block per call in this exact format:\n'
+  + '<tool_call>\n{"name": "<tool name>", "arguments": {<arguments>}}\n</tool_call>\n'
+  + 'Do not emit DSML or any other tool-call markup.';
+
+/** 会话键: 系统提示 + 首条用户消息的稳定摘要，用于 v5 服务端续轮。 */
+function v5SessionKeyOf(messages) {
+  const sys = [];
+  let firstUser = '';
+  for (const m of messages || []) {
+    if (!m || typeof m !== 'object') continue;
+    const role = String(m.role || '').toLowerCase();
+    if (role === 'system' || role === 'developer') sys.push(agentV5.textOfContent(m.content));
+    else if (role === 'user' && !firstUser) firstUser = agentV5.textOfContent(m.content);
+  }
+  const seed = sys.join('\n').slice(0, 400) + '\0' + firstUser.slice(0, 400);
+  return createHash('sha1').update(seed).digest('hex').slice(0, 20);
+}
+
+/**
+ * Trae CN v5/generate 主通道。
+ *
+ * 返回 { error: null } 表示成功；{ skipped: true } 表示空对话；其它含 error。
+ * 首字节前失败时由 traeChat 决定是否回退旧链路。
+ */
+async function traeChatV5Once(body, configName, modelName, { onOutput, onUsage, onDone, onError, signal }, opts = {}) {
+  // 工具输出内容审查（2026-12-29 实锤）：上游对 tool 角色内容做风险评分，
+  // 累计超阈值即整条 4011（伪装成「exceeded the rate limit」）。重试时由
+  // 调用方传入脱敏后的 messages，其余逻辑不变（绝不改入参 body）。
+  if (opts.messagesOverride) body = { ...body, messages: opts.messagesOverride };
+  const sessionKey = v5SessionKeyOf(body.messages);
+  const { acc } = pickAccountForSession(sessionKey, configName);
+  const device = agentV3.deriveDevice(acc, DEVICE_ID);
+  const site = {
+    appId: (CFG.headers && CFG.headers['x-app-id']) || agentV5.V5_APP_ID,
+    brand: 'All Series',
+    osVersion: 'Windows 11 Pro',
+  };
+  // v5 的 Max 模式由 mode_type=2 决定，__dev/__max 后缀不参与；默认开启以拿 936k 窗口。
+  let maxMode = V5_MAX_MODE;
+
+  let imgPlan;
+  try {
+    imgPlan = agentV5.prepareImages(body.messages);
+  } catch (e) {
+    const msg = `Trae v5 图片解析失败: ${(e && e.message) || e}`;
+    console.error(`[trae-v5] ${msg}`);
+    onError && onError(msg);
+    return { error: msg, v5: true };
+  }
+  const imageMap = [];
+  if (imgPlan.images.length) {
+    console.log(`[trae-v5] ${configName} 上传当前轮图片 ${imgPlan.images.length} 张`);
+    const uploadSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(60000)])
+      : AbortSignal.timeout(60000);
+    try {
+      for (const img of imgPlan.images) {
+        const imageId = await agentV3.uploadImage(acc, img, device, {
+          fetchImpl: ahaNet.fetch,
+          origin: agentV3.V3_ORIGIN,
+          site,
+          signal: uploadSignal,
+        });
+        imageMap.push({ msgIndex: img.msgIndex, partIndex: img.partIndex, imageId });
+      }
+    } catch (e) {
+      const msg = `Trae v5 图片上传失败: ${(e && e.message) || e}`;
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, v5: true };
+    }
+  }
+
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  const effort = body.reasoning_effort
+    || (body.reasoning && body.reasoning.effort)
+    || (body.thinking && body.thinking.effort)
+    || '';
+
+  let forceFresh = false;
+  let agentType = agentV5.resolveAgentType(configName);
+  let curMax = maxMode;
+  let refreshed = false;
+  let corrective = 0;
+  let pending = null;
+  let chunkTexts = null;
+  let chunkIdx = 0;
+
+  for (let step = 0; step < 12; step++) {
+    let built;
+    if (pending) {
+      built = pending;
+      pending = null;
+    } else {
+      try {
+        built = agentV5.buildRequest({
+          messages: body.messages,
+          tools,
+          modelKey: configName,
+          displayName: modelName,
+          acc,
+          device,
+          sessionKey,
+          maxMode: curMax,
+          effort,
+          imageMap,
+          forceFresh,
+          agentTypeOverride: agentType,
+        });
+      } catch (e) {
+        const msg = `Trae v5 请求构造失败: ${(e && e.message) || e}`;
+        console.error(`[trae-v5] ${msg}`);
+        onError && onError(msg);
+        return { error: msg, v5: true };
+      }
+    }
+    if (!built) return { skipped: true };
+    const state = built.state;
+    const meta = built.meta;
+    const isCorrective = meta.mode === 'corrective';
+
+    // 单次请求超限且无法分段：直接报明确错误，不再回退旧链路（旧链路更小，必然失败）
+    if (meta.oversize) {
+      const need = meta.chunkCount
+        ? `（需要 ${meta.chunkCount} 段，超过上限 ${agentV5.maxChunks()} 段）`
+        : '';
+      const msg = `Trae v5 请求超过上游单次上限（约 ${Math.round(agentV5.maxBodyBytes() / 1024)} KiB）${need}，请压缩输入后重试`;
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, fatal: true, v5: true };
+    }
+    // 分段投递：首段已在 built.body 中；后续段在同一 context 上续发
+    if (meta.chunkTexts && meta.chunkTexts.length > 1 && !built.isChunk) {
+      chunkTexts = meta.chunkTexts;
+      chunkIdx = 0;
+      built.isChunk = true;
+      built.suppressOutput = true;
+      console.log(`[trae-v5] ${configName} 请求超过单次上限，分 ${chunkTexts.length} 段投递`);
+    }
+
+    const headers = agentV5.headers(acc, device, site);
+    if (!isCorrective) {
+      const toolNames = tools.map((t) => String((t && t.function && t.function.name) || (t && t.name) || '')).filter(Boolean);
+      console.log(`[trae-v5] ${configName} uid=${acc.uid} mode=${meta.mode} agent=${agentType} max=${curMax} emu=${built.emu} tools=${tools.length}${toolNames.length ? '(' + toolNames.slice(0, 24).join(',') + ')' : ''} images=${imageMap.length}`);
+    }
+    const ac = new AbortController();
+    const upstreamSignal = signal ? AbortSignal.any([signal, ac.signal]) : ac.signal;
+    let watchdogTripped = null;
+    let resp;
+    try {
+      resp = await ahaNet.fetch(agentV5.V5_ORIGIN + agentV5.V5_PATH, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(built.body),
+        signal: upstreamSignal,
+      });
+    } catch (e) {
+      const msg = `Trae v5 请求失败: ${(e && e.message) || e}`;
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, v5: true };
+    }
+    if (resp.status !== 200) {
+      const text = await resp.text().catch(() => '');
+      const snippet = text.slice(0, 300);
+      // lite 优先（原生 MCP 工具）；模型在 lite 下无配置/5xx/准入拒绝时回退 remote
+      const liteUnsupported = agentType === 'solo_agent_lite' && meta.mode === 'fresh'
+        && ((resp.status === 400 && /4023|model config not found|not found/i.test(text))
+          || [500, 502, 503, 504].includes(resp.status)
+          || (resp.status === 403 && /4011|U002|access_rejected/i.test(text)));
+      if (liteUnsupported) {
+        console.warn(`[trae-v5] ${configName} lite 不可用 (HTTP ${resp.status}: ${snippet.slice(0, 120)})，切 solo_agent_remote 重试`);
+        agentType = 'solo_agent_remote';
+        forceFresh = true;
+        agentV5.invalidateSession(state);
+        continue;
+      }
+      // 400: 先去掉 mode_type=2 重试，再切 agent_type 重试
+      if (resp.status === 400 && meta.mode === 'fresh') {
+        if (curMax) {
+          console.warn(`[trae-v5] ${configName} 400 (mode_type=2 被拒)，去掉 Max 模式重试: ${snippet.slice(0, 120)}`);
+          curMax = false;
+          forceFresh = true;
+          agentV5.invalidateSession(state);
+          continue;
+        }
+        const alt = agentType === 'solo_agent_lite' ? 'solo_agent_remote' : 'solo_agent_lite';
+        console.warn(`[trae-v5] ${configName} 400，切换 agent_type=${alt} 重试: ${snippet.slice(0, 120)}`);
+        agentType = alt;
+        curMax = false;
+        forceFresh = true;
+        agentV5.invalidateSession(state);
+        continue;
+      }
+      const isCtxScope = resp.status === 403 && /5100013|context scope/i.test(text);
+      if (!isCorrective && meta.mode !== 'fresh' && !refreshed
+          && (isCtxScope || [400, 404, 410, 500, 502, 503, 504].includes(resp.status))) {
+        console.warn(`[trae-v5] ${configName} 续轮失败 HTTP ${resp.status}，丢弃会话全量重放: ${snippet.slice(0, 120)}`);
+        agentV5.invalidateSession(state);
+        refreshed = true;
+        forceFresh = true;
+        continue;
+      }
+      const msg = `Trae v5 HTTP ${resp.status}: ${snippet}`;
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, v5: true };
+    }
+    const ct = String(resp.headers.get('content-type') || '');
+    if (!ct.includes('event-stream')) {
+      const text = await resp.text().catch(() => '');
+      let code = null;
+      let message = text.slice(0, 300);
+      try {
+        const j = JSON.parse(text);
+        if (j && typeof j === 'object') {
+          code = j.code ?? (j.error && j.error.code) ?? null;
+          message = j.message ?? (j.error && j.error.message) ?? message;
+        }
+      } catch { /* 非 JSON 原样进入错误文案 */ }
+      const msg = `Trae v5 返回非事件流${code != null ? ` (code=${code})` : ''}: ${message}`;
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, code, v5: true };
+    }
+
+    // 看门狗：与旧通道同口径，防止上游挂死。
+    const armWatchdog = (ms, label) => setTimeout(() => {
+      if (watchdogTripped) return;
+      watchdogTripped = `${label} ${Math.round(ms / 1000)}s 无上游数据`;
+      console.error(`[trae-v5] 看门狗触发: ${watchdogTripped} → abort 上游连接`);
+      try { ac.abort(); } catch { /* ignore */ }
+    }, ms);
+    let wd = armWatchdog(60000, '首字节');
+    const FEED = () => {
+      clearTimeout(wd);
+      wd = armWatchdog(120000, '读流中断');
+    };
+
+    let emittedText = false;
+    let emittedReasoning = false;
+    const calls = [];
+    let streamErr = null;
+    let streamCode = null;
+    let finishSeen = false;
+    let finish = null;
+    try {
+      for await (const part of agentV5.parts(
+        agentV3.parseSse(resp.body, FEED),
+        { tools, emu: built.emu, fullToOrig: built.fullToOrig, state },
+      )) {
+        if (part.error) {
+          streamErr = part.error;
+          streamCode = part.code;
+          console.error(`[trae-v5] event:error code=${streamCode}: ${String(streamErr).slice(0, 300)}`);
+          break;
+        }
+        if (part.reasoning) {
+          emittedReasoning = true;
+          if (!built.suppressOutput) onOutput && onOutput({ reasoning_content: part.reasoning });
+        }
+        if (part.text) {
+          emittedText = true;
+          if (!built.suppressOutput) onOutput && onOutput({ response: part.text });
+        }
+        if (part.call) {
+          const index = calls.length;
+          calls.push(part.call);
+          if (!built.suppressOutput) {
+            onOutput && onOutput({
+              tool_calls: [{
+                index,
+                id: part.call.id,
+                type: 'function',
+                function_call: { name: part.call.name, arguments: part.call.arguments },
+              }],
+            });
+          }
+        }
+        if (part.usage) onUsage && onUsage(part.usage);
+        if (part.finish) {
+          finishSeen = true;
+          finish = part.finish;
+        }
+      }
+    } catch (e) {
+      if (watchdogTripped) {
+        streamErr = `Trae v5 上游${watchdogTripped} (连接已中止)`;
+      } else if (e && e.name === 'AbortError') {
+        streamErr = 'Trae v5 上游连接被中止 (AbortError)';
+      } else {
+        streamErr = `Trae v5 流式读取失败: ${(e && e.message) || e}`;
+      }
+    } finally {
+      clearTimeout(wd);
+      try {
+        // 必须 await：cancel() 在锁住的流上返回 rejected promise，不 await 会变成
+        // unhandledRejection，Node 24 下直接杀掉整个 Trae 后端。
+        if (resp.body && !resp.body.locked && typeof resp.body.cancel === 'function') {
+          await resp.body.cancel();
+        }
+      } catch { /* ignore */ }
+    }
+
+    if (streamErr) {
+      if (String(streamCode) === '5300001' && !emittedText && !emittedReasoning
+          && calls.length === 0 && !refreshed && !built.isChunk) {
+        console.warn(`[trae-v5] ${configName} 5300001 (${String(streamErr).slice(0, 100)})，丢弃会话全量重放`);
+        agentV5.invalidateSession(state);
+        refreshed = true;
+        forceFresh = true;
+        continue;
+      }
+      const msg = `Trae v5: ${streamErr}`;
+      console.error(`[trae-v5] 失败${streamCode != null ? ` (code=${streamCode})` : ''}: ${String(streamErr).slice(0, 300)}`);
+      onError && onError(msg);
+      return { error: msg, code: streamCode, v5: true };
+    }
+    if (!finishSeen) {
+      const msg = 'Trae v5: 事件流提前结束（未收到 request_completion）';
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, v5: true };
+    }
+
+    // 分段投递：中间段只让上游接收内容（不向客户端输出），最后一段正常输出
+    if (built.isChunk && chunkIdx < chunkTexts.length - 1) {
+      if (!state.contextId || !state.historyIdList.length) {
+        const msg = 'Trae v5 分段投递失败: 上游未返回 context_id/history_id';
+        console.error(`[trae-v5] ${msg}`);
+        onError && onError(msg);
+        return { error: msg, fatal: true, v5: true };
+      }
+      chunkIdx++;
+      const isLast = chunkIdx >= chunkTexts.length - 1;
+      console.log(`[trae-v5] ${configName} 分段投递 ${chunkIdx + 1}/${chunkTexts.length}${isLast ? '（最后一段）' : ''}`);
+      pending = {
+        body: agentV5.buildCorrectiveBody(state, chunkTexts[chunkIdx]),
+        state,
+        meta: { mode: 'chunk', turnCount: meta.turnCount, emuTools: built.emu },
+        emu: built.emu,
+        fullToOrig: built.fullToOrig,
+        isChunk: true,
+        suppressOutput: !isLast,
+      };
+      continue;
+    }
+
+    // emu 模型: 无正文且无工具调用 → 同一 context 发纠正消息重试 (最多 2 次)
+    if (built.emu && !built.suppressOutput && !emittedText && calls.length === 0
+        && state.contextId && state.historyIdList.length && corrective < 2) {
+      corrective++;
+      console.warn(`[trae-v5] ${configName} emu 轮无正文/无工具调用，发纠正消息重试 (${corrective}/2)`);
+      pending = {
+        body: agentV5.buildCorrectiveBody(state, EMU_CORRECTIVE),
+        state,
+        meta: { mode: 'corrective', turnCount: meta.turnCount, emuTools: true },
+        emu: true,
+        fullToOrig: built.fullToOrig,
+      };
+      continue;
+    }
+    if (built.emu && !emittedText && calls.length === 0) {
+      const msg = 'Trae v5: 模型未返回正文或工具调用 (emu 纠正重试已用尽)';
+      console.error(`[trae-v5] ${msg}`);
+      onError && onError(msg);
+      return { error: msg, v5: true };
+    }
+
+    agentV5.commitState(state, meta, calls);
+    console.log(`[trae-v5] ${configName} 完成 (mode=${meta.mode}, tools=${calls.length}, text=${emittedText})`);
+    // 轮次结算：v5 的 token_usage 不含 credits，靠服务端 session_id 回查
+    // get_session_usage 后写 spool，usage_collector 入库供积分看板展示。
+    if (state.sessionId) {
+      recordV5Usage(acc, configName, state.sessionId, state.conversationId,
+        extractUserInput(body.messages))
+        .catch((e) => console.warn('[trae-v5][usage] 回查失败:', (e && e.message) || e));
+    }
+    if (finish) onDone && onDone(finish);
+    return { error: null, v5: true };
+  }
+  const msg = 'Trae v5: 重试次数耗尽';
+  console.error(`[trae-v5] ${msg}`);
+  onError && onError(msg);
+  return { error: msg, v5: true };
+}
+
+// traeChat: v5 主通道 + 变体兜底 + 4011 时 agent-v3 退路
 async function traeChat(body, handlers) {
   const { configName, modelName } = resolveModelNames(body.model);
   const userGaveVariant = hasModelVariant(modelName);
   const firstModelName = userGaveVariant ? modelName : `${modelName}${DEFAULT_VARIANT}`;
+
+  // 优先 v5/generate（官方客户端主通道，Max 模式 ~936k 窗口）；首字节前失败再回退旧链路。
+  if (!V5_DISABLE) {
+    // 工具输出内容审查脱敏重试（2026-12-29 实锤）：
+    // 先原样打一次；若是内容审查 4011 且还没吐过内容，用脱敏后的 messages 再试一次。
+    // 正常内容一次就过，不会多打上游；已吐内容绝不重发（避免重复输出/工具调用错乱）。
+    let msgsForTry = body.messages;
+    let v5buf;
+    let v5;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      v5buf = makeBufferedHandlers(handlers);
+      v5 = await traeChatV5Once(body, configName, modelName, v5buf.buffered,
+        attempt === 0 ? {} : { messagesOverride: msgsForTry });
+      if (v5buf.st.emitted) break;
+      const emsg = String((v5 && v5.error) || v5buf.st.error || '');
+      const isReview = String(v5 && v5.code || '') === '4011'
+        || /exceeded the rate limit|access_rejected|\[U002\]/i.test(emsg);
+      if (attempt === 0 && isReview) {
+        const red = redactRiskyToolOutputs(body.messages);
+        if (red.redacted > 0) {
+          msgsForTry = red.messages;
+          console.warn(`[trae-v5] ${configName} 4011 疑似工具输出内容审查，脱敏 ${red.redacted} 条后重试`);
+          continue;
+        }
+        console.warn(`[trae-v5] ${configName} 4011 但无高风险工具输出可脱敏，不重试`);
+      }
+      break;
+    }
+    if (v5buf.st.emitted || (v5 && !v5.error && !v5.skipped)) {
+      if (v5buf.st.error) handlers.onError && handlers.onError(v5buf.st.error);
+      if (v5buf.st.done) handlers.onDone && handlers.onDone(v5buf.st.done);
+      return v5 || { error: null };
+    }
+    // 致命错误（请求超上游单次上限且无法分段等）：旧链路容量更小，回退没有意义
+    if (v5 && v5.fatal) {
+      if (v5buf.st.error) handlers.onError && handlers.onError(v5buf.st.error);
+      return v5;
+    }
+    if (v5 && !v5.skipped) {
+      console.warn(`[trae-v5] ${configName} v5/generate 失败，回退旧链路: ${String(v5.error || v5buf.st.error || '').slice(0, 160)}`);
+    }
+  }
 
   // 首字节前先不把 error/done 透给调用方 (可能是可回退的模型名错误)
   let { st, buffered } = makeBufferedHandlers(handlers);
@@ -783,6 +1371,7 @@ async function traeChatV3Once(body, configName, { onOutput, onUsage, onDone, onE
   let lastError = null;
   let lastCode = null;
   let finishSeen = false;
+  let sawAnyOutput = false;
   let toolIndex = 0;
   try {
     for await (const part of agentV3.parts(
@@ -795,9 +1384,10 @@ async function traeChatV3Once(body, configName, { onOutput, onUsage, onDone, onE
         console.error(`[trae-v3] event:error code=${lastCode}: ${String(lastError).slice(0, 300)}`);
         break;
       }
-      if (part.reasoning) onOutput && onOutput({ reasoning_content: part.reasoning });
-      if (part.text) onOutput && onOutput({ response: part.text });
+      if (part.reasoning) { sawAnyOutput = true; onOutput && onOutput({ reasoning_content: part.reasoning }); }
+      if (part.text) { sawAnyOutput = true; onOutput && onOutput({ response: part.text }); }
       if (part.call) {
+        sawAnyOutput = true;
         const index = toolIndex++;
         onOutput && onOutput({
           tool_calls: [{
@@ -831,6 +1421,11 @@ async function traeChatV3Once(body, configName, { onOutput, onUsage, onDone, onE
         await resp.body.cancel();
       }
     } catch { /* ignore */ }
+  }
+  // 有产出或被上游收尾（即使中途出错）的轮次都可能已扣费：异步补记本轮结算。
+  if ((finishSeen || sawAnyOutput) && task && task.session_id) {
+    recordAgentUsage(acc, configName, flat, task)
+      .catch((e) => console.warn('[trae-v3][usage] 回查失败:', (e && e.message) || e));
   }
   if (lastError) {
     const msg = `Trae agent-v3: ${lastError}`;
@@ -1373,13 +1968,13 @@ const server = http.createServer(async (req, res) => {
             },
             onQueue: onQueueHint,
             onDone: (fr) => endStream(fr),
-            onError: (msg) => endStreamError(msg),
+            onError: (msg) => endStreamError(clientSafeError(msg)),
             signal: clientAbort.signal,
           });
           if (merger.calls.size > 0) endStream('tool_calls');
           else endStream('stop');
         } catch (e) {
-          endStreamError((e && e.message) || e);
+          endStreamError(clientSafeError((e && e.message) || e));
         } finally {
           clearInterval(hb);
         }
@@ -1412,11 +2007,11 @@ const server = http.createServer(async (req, res) => {
               }
             },
             onDone: (fr) => { finishReason = fr || 'stop'; },
-            onError: (msg) => { traeError = msg; },
+            onError: (msg) => { traeError = clientSafeError(msg); },
             signal: clientAbort.signal,
           });
         } catch (e) {
-          traeError = String(e.message || e);
+          traeError = clientSafeError(String(e.message || e));
         }
 
         const toolCalls = merger.getFinal();

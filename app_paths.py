@@ -62,6 +62,53 @@ def ensure_playwright_browsers_path():
     os.environ['PLAYWRIGHT_BROWSERS_PATH'] = PLAYWRIGHT_BROWSERS_DIR
     return PLAYWRIGHT_BROWSERS_DIR
 
+
+# ---------------------------------------------------------------------------
+# 忽略失效的系统代理 (2026-12-31 事故)
+# ---------------------------------------------------------------------------
+# 背景: 本机 Windows 用户环境变量里残留
+#   HTTP_PROXY / HTTPS_PROXY / ALL_PROXY = http://127.0.0.1:7897
+# (Clash Verge 的 mixed port), 但 Clash 未运行、该端口没有任何监听。
+# Python 的 urllib 和「未显式传 transport」的 httpx 会读这些环境变量, 把
+# 上游请求(账号积分 trae/wb/wb_intl、模型倍率、模型目录、签到、流水采集、
+# 登录助手里的 token 接口)全部发往这个死代理 → WinError 10061,
+# 界面表现就是「当前积分 —」「积分消耗倍率不显示」。
+#
+# 处理: 在进程入口把代理环境变量清掉 + 设 NO_PROXY='*', 让本进程及其子进程
+# **一律直连** (与 provider 侧显式 AsyncHTTPTransport 的直连口径一致)。
+# 只改本进程的环境副本, 不动 Windows 注册表/用户环境变量, 也不动系统代理。
+# 整个过程幂等, 可重复调用。
+#
+# 如需恢复「按环境变量走代理」(例如希望外网更新检查走 Clash), 设
+#   OPENAI_USE_ENV_PROXY=1
+def ensure_direct_connect():
+    """清掉环境变量里的代理并强制直连 (幂等)。
+
+    返回 True = 已强制直连; False = 因 OPENAI_USE_ENV_PROXY 显式开关保留代理。
+    """
+    if (os.environ.get('OPENAI_USE_ENV_PROXY') or '').strip().lower() in (
+            '1', 'true', 'yes', 'on'):
+        return False
+    removed = []
+    for key in list(os.environ.keys()):
+        if key.lower() in ('http_proxy', 'https_proxy', 'all_proxy'):
+            os.environ.pop(key, None)
+            removed.append(key.upper())
+    # NO_PROXY='*': urllib / httpx 都不使用代理, 且不会回落到注册表里的
+    # 系统代理 (getproxies() 见环境变量非空就不再读注册表)。
+    os.environ['NO_PROXY'] = '*'
+    os.environ['no_proxy'] = '*'
+    if removed:
+        try:
+            import logging
+            logging.getLogger('openapi.app_paths').info(
+                '已忽略环境变量代理(%s), 改为直连 '
+                '(见 app_paths.ensure_direct_connect)', ','.join(sorted(set(removed))))
+        except Exception:  # noqa: BLE001 — 日志失败不影响业务
+            pass
+    return True
+
+
 # 品牌化 exe 的落点:
 #   源码态 —— procname.py 在 runtime\Scripts\ 下生成 shim (复制解释器 + 注入图标)
 #   打包态 —— 品牌 exe 直接躺在安装根, 没有 runtime\Scripts\ 这一层

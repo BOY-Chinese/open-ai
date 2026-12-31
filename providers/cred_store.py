@@ -45,6 +45,7 @@ logger = logging.getLogger("openapi.providers.cred_store")
 _CODEARTS_FIELDS = ("refreshToken", "credentials", "expiresAt", "refreshedAt")
 _QODER_FIELDS = ("accessToken", "refreshToken", "expiresAt", "refreshedAt")
 _WORKBUDDY_FIELDS = ("accessToken", "refreshToken", "expiresAt", "refreshedAt")
+_DEVECO_FIELDS = ("accessToken", "jwtToken", "expiresAt", "refreshedAt")
 
 # 段名 → 回写字段（未登记的段默认按 Qoder 那套，多写的字段不会伤到别人）
 FIELDS_BY_SEGMENT = {
@@ -53,6 +54,7 @@ FIELDS_BY_SEGMENT = {
     "qoder_intl": _QODER_FIELDS,
     "workbuddy": _WORKBUDDY_FIELDS,
     "workbuddy_intl": _WORKBUDDY_FIELDS,
+    "deveco": _DEVECO_FIELDS,
 }
 
 # 段名 → 账号主键字段名（workbuddy 族用 userId，其余用 uid）

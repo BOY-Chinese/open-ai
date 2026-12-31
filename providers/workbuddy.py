@@ -19,6 +19,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import time
 import uuid
 
@@ -420,6 +421,32 @@ def _to_upstream_body(body: dict, default_model: str,
     return out
 
 
+def _fallback_upstream_body(up_body: dict) -> dict:
+    """复制请求体并启用 fallback 全屏蔽（11128 兜底重试用，绝不改入参）。"""
+    out = dict(up_body)
+    msgs = out.get("messages")
+    if isinstance(msgs, list):
+        out["messages"] = [dict(m) if isinstance(m, dict) else m for m in msgs]
+        sanitize_messages(out["messages"], mode="fallback")
+    return out
+
+
+def _is_channel_verification_block(status: int, err_text: str) -> bool:
+    """是否 workbuddy 的「提示词渠道校验」11128（排除 intl 的首条消息 11128）。"""
+    if status != 400:
+        return False
+    try:
+        data = json.loads(err_text)
+    except Exception:
+        return False
+    if data.get("code") != 11128:
+        return False
+    text = " ".join(str(data.get(k) or "") for k in ("msg", "message")).lower()
+    # 国际版还复用 11128 表示 "first message is not system prompt"，
+    # 那类错误是请求结构问题，重试（尤其全屏蔽重试）没有意义。
+    return "first message" not in text
+
+
 def _parse_sse_line(line: str):
     """解析单条 SSE data 行, 返回 (obj | None)。"""
     line = line.strip()
@@ -436,6 +463,11 @@ def _parse_sse_line(line: str):
 
 class WorkBuddyProvider(Provider):
     name = "workbuddy"
+    # 6004（CraftRateTPDLimit，每日 token 额度用尽）时的回退模型。
+    # 子类按目录覆盖（如国际版 free 模型 -> 付费变体）。
+    # 2026-12-30: 国内版 hy4.1-flash 是免费模型（credits x0.00），每日额度用尽
+    # 后回退到同目录付费变体 hy4.1-flash-paid（x0.03），避免链在长任务中半路 429。
+    _QUOTA_FALLBACK_MODELS: dict[str, str] = {"hy4.1-flash": "hy4.1-flash-paid"}
 
     def __init__(self, cfg: dict):
         # 多账号: accounts 数组, 每项 {accessToken, refreshToken, userId}
@@ -463,6 +495,10 @@ class WorkBuddyProvider(Provider):
         self.aliases.update({k: v for k, v in (cfg.get("models") or {}).items()})
         self._client: httpx.AsyncClient | None = None
         self._refresh_lock = asyncio.Lock()
+        # 配额冷却: (userId, 上游模型名) -> resetAt(epoch 秒)
+        # 2026-12-30: 6004=CraftRateTPDLimit（每日 token 额度用尽），命中后
+        # 记住 resetAt，后续请求直接跳过该「账号+模型」，优先走回退模型/换号。
+        self._quota_cooldown: dict[tuple, float] = {}
         # 账号运行态 (2026-09-19): 上游明确拒绝鉴权时标记, 账号管理页展示「真状态」
         self._health = AccountHealth()
         # ---- 动态模型拉取 (启动/每日刷新, 失败回退静态表) ----
@@ -740,41 +776,198 @@ class WorkBuddyProvider(Provider):
 
         return resp
 
+    # ---------- 配额/限流辅助 (2026-12-30) ----------
+    def _build_up_body(self, body: dict) -> dict:
+        """构造上游请求体（子类可覆盖，如国际版注入 system）。"""
+        return _to_upstream_body(body, self.default_model, self.aliases)
+
+    @staticmethod
+    def _biz_code(err_text: str) -> tuple[int, dict]:
+        try:
+            j = json.loads(err_text or "")
+            if isinstance(j, dict):
+                try:
+                    return int(j.get("code") or 0), j
+                except (TypeError, ValueError):
+                    return 0, j
+        except Exception:  # noqa: BLE001
+            pass
+        return 0, {}
+
+    @staticmethod
+    def _quota_reset_at(j: dict, err_text: str) -> float:
+        """从 429/6004 错误体里取 resetAt（epoch 秒），取不到给 now+600。"""
+        now = time.time()
+        try:
+            ra = float(j.get("resetAt") or (j.get("extra") or {}).get("resetAt") or 0)
+            if ra > now:
+                return ra
+        except Exception:  # noqa: BLE001
+            pass
+        m = re.search(r"reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*UTC([+-]\d+)",
+                      err_text or "")
+        if m:
+            try:
+                from datetime import datetime, timedelta, timezone
+                tz = timezone(timedelta(hours=int(m.group(2))))
+                ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz).timestamp()
+                if ts > now:
+                    return ts
+            except Exception:  # noqa: BLE001
+                pass
+        return now + 600.0
+
+    def _quota_key(self, account: dict, model: str) -> tuple:
+        return (str(account.get("userId") or ""), str(model or ""))
+
+    def _quota_blocked(self, account: dict, model: str) -> bool:
+        key = self._quota_key(account, model)
+        until = self._quota_cooldown.get(key, 0.0)
+        if not until:
+            return False
+        if until > time.time():
+            return True
+        self._quota_cooldown.pop(key, None)
+        return False
+
+    def _mark_quota_blocked(self, account: dict, model: str, until: float) -> None:
+        self._quota_cooldown[self._quota_key(account, model)] = until
+
+    def _quota_fallback_model(self, model: str) -> str:
+        fb = (self._QUOTA_FALLBACK_MODELS or {}).get(model)
+        if not fb or fb == model:
+            return ""
+        if fb in self.aliases or fb in self._upstream_models:
+            return fb
+        return ""
+
+    def _candidate_accounts(self, first: dict) -> list[dict]:
+        """账号候选顺序：当前账号优先，其次其它启用且未失效账号（配额用尽时换号）。"""
+        out = []
+        seen = set()
+        if first:
+            out.append(first)
+            seen.add(str(first.get("userId") or first.get("accessToken") or ""))
+        for a in self.accounts:
+            if not a.get("enabled", True) or self._health.is_invalid(a.get("userId")):
+                continue
+            key = str(a.get("userId") or a.get("accessToken") or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(a)
+        return out
+
+    def _candidate_models(self, account: dict, model: str) -> list[str]:
+        """模型候选：原模型（未在 TPD 冷却中）→ 配额回退模型。"""
+        out = []
+        if model and not self._quota_blocked(account, model):
+            out.append(model)
+        fb = self._quota_fallback_model(model)
+        if fb and not self._quota_blocked(account, fb):
+            out.append(fb)
+        if not out:
+            out.append(model)   # 全部冷却中仍打一次，让上游给出真实错误/重置时间
+        return out
+
     # ---------- 会话 ----------
     async def _chat_events(self, body: dict, account: dict):
-        """发起上游请求, 产出 SSE 解析后的 dict 事件流。"""
-        up_body = _to_upstream_body(body, self.default_model, self.aliases)
-        resp = await self._request_upstream(up_body, account)
-        if resp is None:
-            raise RuntimeError("workbuddy 上游请求失败")
-        if resp.status_code != 200:
-            err_text = (await resp.aread()).decode("utf-8", errors="replace")
-            await resp.aclose()
-            if resp.status_code in (401, 403):
-                # 走到这里 = 首发被拒且刷新重试仍被拒 (或无 refreshToken 可刷)
-                # → 该账号的凭据已被上游判死, 沉淀运行态供账号管理页标红
-                self._health.mark_invalid(
-                    account.get("userId"),
-                    reason=f"chat 被拒 HTTP {resp.status_code} (含刷新重试)")
-            # ★ 2026-10-27: 400 code=11128 的 displayTips 会被旧的 300 字上限截断,
-            #   同时把被拒请求体落盘 —— 否则定位不到是哪一句触发了渠道校验。
-            _dump_rejected(resp.status_code, err_text, up_body)
-            raise RuntimeError(
-                f"workbuddy upstream HTTP {resp.status_code}: {err_text[:1500]}")
-        self._health.mark_ok(account.get("userId"))
-        try:
-            async for line in resp.aiter_lines():
-                obj = _parse_sse_line(line)
-                if obj:
-                    yield obj
-        except Exception as e:  # noqa: BLE001
-            # 流式传输中途网络中断 (2026-10-04): httpx.ReadError/ReadTimeout 的
-            # str() 为空, 裸抛出去客户端只看到 {"message":""}; 包一层带上
-            # provider 与语义说明。★ 不做自动重试: 部分内容已发给客户端,
-            # 重发整段会造成重复输出/工具调用错乱, 只能把原因说清楚。
-            raise RuntimeError(describe_net_exc(e, "workbuddy 流式传输中断")) from e
-        finally:
-            await resp.aclose()
+        """发起上游请求, 产出 SSE 解析后的 dict 事件流。
+
+        2026-12-30 配额/限流处理（WorkBuddy 6004 = CraftRateTPDLimit，每日 token
+        额度用尽，非瞬时抖动；官方客户端遇到后只提示升级/换模型）：
+          1. 记录 resetAt 冷却，后续请求直接跳过已耗尽的「账号+模型」；
+          2. 先尝试同目录付费回退模型（_QUOTA_FALLBACK_MODELS，如国际版
+             deepseek-v4.1-flash → deepseek-v4.1-flash-sg）；
+          3. 再尝试其它启用账号（多账号共享通道时换号续命）；
+          4. 全部失败才抛出错误（含 429，auto_router 会判 busy 并切下一个模型）。
+        """
+        requested = str(body.get("model") or self.default_model)
+        base_model = self.normalize_model(requested)
+        accounts = self._candidate_accounts(account)
+        last_err = ""
+        for acc in accounts:
+            got_resp = None
+            for m in self._candidate_models(acc, base_model):
+                body2 = dict(body)
+                body2["model"] = m
+                up_body = self._build_up_body(body2)
+                resp = await self._request_upstream(up_body, acc)
+                if resp is None:
+                    last_err = f"{self.name} 上游请求失败"
+                    continue
+                if resp.status_code == 200:
+                    self._health.mark_ok(acc.get("userId"))
+                    got_resp = resp
+                    if m != base_model:
+                        logger.warning("%s 模型 %s 配额用尽，已回退到 %s (账号=%s)",
+                                       self.name, base_model, m, acc.get("userId"))
+                    break
+                err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                await resp.aclose()
+                code, j = self._biz_code(err_text)
+                if resp.status_code in (401, 403):
+                    # 首发被拒且刷新重试仍被拒 → 凭据已被上游判死，沉淀运行态
+                    self._health.mark_invalid(
+                        acc.get("userId"),
+                        reason=f"chat 被拒 HTTP {resp.status_code} (含刷新重试)")
+                # ★ 2026-10-27: 被拒请求体落盘，便于定位渠道校验命中句
+                _dump_rejected(resp.status_code, err_text, up_body)
+                # 2026-12-27: 主路径整句改写后仍被 11128 拒 → 同账号/同模型
+                # 用 fallback 全屏蔽重试一次（不改入参、只重试一次）。
+                if _is_channel_verification_block(resp.status_code, err_text):
+                    logger.warning("%s 命中 11128（提示词渠道校验），启用兜底全屏蔽重试一次",
+                                   self.name)
+                    fb_body = _fallback_upstream_body(up_body)
+                    resp2 = await self._request_upstream(fb_body, acc)
+                    if resp2 is None:
+                        last_err = f"{self.name} 兜底重试上游请求失败"
+                        continue
+                    if resp2.status_code == 200:
+                        self._health.mark_ok(acc.get("userId"))
+                        logger.info("%s 11128 兜底重试成功", self.name)
+                        got_resp = resp2
+                        if m != base_model:
+                            logger.warning("%s 模型 %s 配额用尽，已回退到 %s (账号=%s)",
+                                           self.name, base_model, m, acc.get("userId"))
+                        break
+                    err2 = (await resp2.aread()).decode("utf-8", errors="replace")
+                    await resp2.aclose()
+                    if resp2.status_code in (401, 403):
+                        self._health.mark_invalid(
+                            acc.get("userId"),
+                            reason=f"chat 兜底重试被拒 HTTP {resp2.status_code}")
+                    _dump_rejected(resp2.status_code, err2, fb_body)
+                    logger.warning("%s 11128 兜底重试仍失败 (HTTP %s)",
+                                   self.name, resp2.status_code)
+                    raise RuntimeError(
+                        f"{self.name} upstream HTTP {resp2.status_code}: {err2[:1500]}")
+                # 429 / 6000-6008 配额限流：记录 resetAt，换回退模型或换号
+                if resp.status_code == 429 or code in (6000, 6001, 6002, 6003, 6004, 6005, 6006, 6007, 6008):
+                    until = self._quota_reset_at(j, err_text)
+                    self._mark_quota_blocked(acc, m, until)
+                    last_err = f"{self.name} upstream HTTP {resp.status_code}: {err_text[:1500]}"
+                    logger.warning("%s 模型 %s 配额/限流 (账号=%s code=%s reset=%s)，尝试下一候选",
+                                   self.name, m, acc.get("userId"), code,
+                                   time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until)))
+                    continue
+                raise RuntimeError(
+                    f"{self.name} upstream HTTP {resp.status_code}: {err_text[:1500]}")
+            if got_resp is not None:
+                try:
+                    async for line in got_resp.aiter_lines():
+                        obj = _parse_sse_line(line)
+                        if obj:
+                            yield obj
+                except Exception as e:  # noqa: BLE001
+                    # 流式传输中途网络中断 (2026-10-04): 裸 httpx.ReadError 的
+                    # str() 为空，包一层语义说明。★ 不做自动重试。
+                    raise RuntimeError(
+                        describe_net_exc(e, f"{self.name} 流式传输中断")) from e
+                finally:
+                    await got_resp.aclose()
+                return
+        raise RuntimeError(last_err or f"{self.name} 上游请求失败")
 
     def _aggregate(self, events) -> tuple:
         """聚合 SSE 事件流 -> (content, reasoning, tool_calls, usage, finish_reason)。"""

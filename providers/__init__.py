@@ -10,6 +10,8 @@
     qdc-      →  qoder-cn       →  qoder_cn       （Qoder 国内版，COSY 签名）
     qd-       →  qoder-intl     →  qoder_intl     （Qoder 国际版，COSY 签名）
     ca-       →  codearts       →  codearts       （华为云 CodeArts Agent）
+    dv-       →  deveco         →  deveco         （华为 DevEco Code / CodeGenie）
+    jc-       →  joycode        →  joycode        （京东 JoyCode）
 
 ★ 前缀路由存在包含关系，route_provider 里的判断顺序是**语义的一部分**：
   ``qdc-`` 必须在 ``qd-`` 之前（否则 qdc-* 会被当成 qd-*）；
@@ -103,6 +105,28 @@ def build_providers(cfg: dict) -> dict:
         except Exception as e:  # noqa: BLE001
             logger.error("codearts provider 初始化失败: %s", e)
 
+    # 华为 DevEco Code（CodeGenie MaaS）: 模型名 dv-*
+    # ★ 有账号才注册 —— 与其它通道同规则，避免未登录也把静态模型目录挂出去。
+    dv_cfg = dict(providers_cfg.get("deveco") or {})
+    if dv_cfg.get("enabled", True) and dv_cfg.get("accounts"):
+        try:
+            from .deveco import DevecoProvider
+            providers["deveco"] = DevecoProvider(dv_cfg)
+            logger.info("已注册 provider: deveco (DevEco Code, dv-*)")
+        except Exception as e:  # noqa: BLE001
+            logger.error("deveco provider 初始化失败: %s", e)
+
+    # 京东 JoyCode（桌面/CLI 的彩网关）: 模型名 jc-*
+    # ★ 有账号才注册 —— 避免未登录也把静态模型目录挂出去。
+    jc_cfg = dict(providers_cfg.get("joycode") or {})
+    if jc_cfg.get("enabled", True) and jc_cfg.get("accounts"):
+        try:
+            from .joycode import JoyCodeProvider
+            providers["joycode"] = JoyCodeProvider(jc_cfg)
+            logger.info("已注册 provider: joycode (京东 JoyCode, jc-*)")
+        except Exception as e:  # noqa: BLE001
+            logger.error("joycode provider 初始化失败: %s", e)
+
     return providers
 
 
@@ -129,6 +153,12 @@ def route_provider(model: str, providers: dict):
     # CodeArts: ca- 前缀（历史 codearts- 前缀同样兼容）
     if m.startswith("ca-") or m.startswith("codearts-"):
         return providers.get("codearts")
+    # DevEco Code: dv- 前缀（内部键/显示名历史前缀 deveco- 同样兼容）
+    if m.startswith("dv-") or m.startswith("deveco-"):
+        return providers.get("deveco")
+    # 京东 JoyCode: jc- 前缀（历史/显示名 joycode- 同样兼容）
+    if m.startswith("jc-") or m.startswith("joycode-"):
+        return providers.get("joycode")
     # WorkBuddy 国际版: wbie- 前缀 / 历史 wbai- 前缀 / 名字含 intl
     # (必须排在 wb- 判断之前, 否则 wbie-xxx 会被误判给国内版 provider)
     if m.startswith("wbie") or m.startswith("wbai") or "intl" in m:

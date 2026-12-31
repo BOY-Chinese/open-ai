@@ -19,6 +19,22 @@ Broker (app_runtime.TaskScheduler) 会以「脚本路径 + 参数」的旧风格
 import os
 import sys
 
+# 2026-12-31: 打包态任务入口也忽略残留的环境变量代理 (见 app_paths)。
+try:
+    import app_paths as _ap
+    _ap.ensure_direct_connect()
+except Exception:  # noqa: BLE001 — 打包/源码兜底, 绝不影响路由
+    # 源码态 (shim 以 `open-ai-task.exe scripts/task_main.py` 方式调起) 时
+    # sys.path[0] 只有 scripts/, 先把安装根补进来再重试一次 (只需直连)。
+    try:
+        _oa_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _oa_root not in sys.path:
+            sys.path.insert(0, _oa_root)
+        import app_paths as _ap2
+        _ap2.ensure_direct_connect()
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def _root():
     """安装根目录 (日志/GUI 面板都在这里)。frozen: exe 在安装根; 脚本态: 上两级。"""
@@ -84,6 +100,18 @@ def _route(script, rest):
         import login_codearts
         return login_codearts.main()
 
+    # 2026-12 新增 DevEco Code 登录助手（浏览器华为账号 OAuth 或 --import-local）
+    if name in ('login_deveco.py', 'login-deveco'):
+        sys.path.insert(0, root)
+        import login_deveco
+        return login_deveco.main()
+
+    # 2026-12 JoyCode 登录助手（浏览器登录；旧本机 auth.json 导入已移除）
+    if name in ('login_joycode.py', 'login-joycode'):
+        sys.path.insert(0, root)
+        import login_joycode
+        return login_joycode.main(rest)
+
     if name in ('wb_web_daily.py', 'wb-web-daily', 'wbweb'):
         sys.argv = ['wb_web_daily.py'] + rest
         import wb_web_daily
@@ -99,7 +127,8 @@ def main():
             '用法: open-ai-task.exe <脚本名|子命令> [参数...]\n'
             '  脚本名: signin_all.py / usage_collector.py / login_trae.py /\n'
             '          login_workbuddy.py / login_workbuddy_intl.py / wb_web_daily.py /\n'
-            '          login_qoder.py / login_codearts.py\n'
+            '          login_qoder.py / login_codearts.py / login_deveco.py /\n'
+            '          login_joycode.py\n'
             '  子命令: signin / collect / login-trae / login-workbuddy / login-workbuddy-intl\n')
         return 2
 

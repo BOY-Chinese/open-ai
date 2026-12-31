@@ -316,7 +316,11 @@ if not _NET_RETRY_DELAYS:
 
 try:  # httpx 是硬依赖，但基类要保持「缺依赖也不炸」的习惯
     import httpx as _httpx
+    import ssl as _ssl
 
+    # ★ 2026-12-30: 加入 ssl.SSLError —— 实测 workbuddy-intl 偶发
+    #   `[SSL: SSLV3_ALERT_BAD_RECORD_MAC]`（TLS 链路抖动），发生在收到响应头
+    #   之前，属于可安全重发的连接级错误。
     _NET_RETRYABLE_EXC: tuple = (
         _httpx.RemoteProtocolError,   # 上游一个响应头都不给就断开（本文件的主角）
         _httpx.ReadError,             # 传输中途被 RST / 对端关闭
@@ -326,6 +330,7 @@ try:  # httpx 是硬依赖，但基类要保持「缺依赖也不炸」的习惯
         _httpx.ConnectTimeout,
         _httpx.WriteTimeout,
         _httpx.PoolTimeout,
+        _ssl.SSLError,
     )
 except Exception:  # noqa: BLE001
     _NET_RETRYABLE_EXC = ()

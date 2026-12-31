@@ -19,6 +19,7 @@ import sys
 import os
 
 import app_paths
+app_paths.ensure_direct_connect()   # 忽略环境里失效的代理 (见 app_paths)
 BASE = app_paths.ROOT          # 安装根 (打包态 = exe 所在目录)
 sys.path.insert(0, BASE)
 

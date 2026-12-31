@@ -17,6 +17,7 @@ from datetime import datetime
 # ★ 打包态 __file__ 指向 _MEI 临时目录, 根必须钉死 (见 app_paths.py)
 try:
     import app_paths as _ap
+    _ap.ensure_direct_connect()     # 忽略环境里失效的代理 (见 app_paths)
     BASE = _ap.ROOT
 except Exception:  # 源码态: __file__ 是绝对路径, 兜底安全
     BASE = os.path.dirname(os.path.abspath(__file__))

@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-测试: prompt_sanitizer —— 产品名屏蔽 + 整句提示词同义改写 (无网络部分)
-====================================================================
-覆盖屏蔽表、整句改写表、角色白名单、幂等性、多模态 content、请求体无副作用。
+测试: prompt_sanitizer —— 整句最小改写(primary) + 11128 兜底全屏蔽(fallback)
+============================================================================
+覆盖:
+  * primary 只改危险整句，保留产品名原样；
+  * primary 只扫 system/assistant，user/tool 不动；
+  * fallback 追加旧的「产品名 → ###」屏蔽表，并可扫描 tool；
+  * 幂等、多模态 content、请求体无副作用；
+  * workbuddy provider 的 _to_upstream_body / _fallback_upstream_body。
+
 运行: python -m unittest tests.test_prompt_sanitizer -v
 
-背景: workbuddy 通道 400 code=11128
-("Illegal API invocation from an unapproved channel") —— 上游扫描提示词内容。
-两轮策略见 prompt_sanitizer 模块文档:
-  * 产品名 → 屏蔽成占位符（2026-10-20）；
-  * 系统提示词整句指纹 → 同义改写（2026-10-27）。
+背景: workbuddy 通道 400 code=11128（2026-12-27 复测结论见模块文档）。
 """
 import os
 import sys
@@ -27,172 +29,187 @@ def _sys(text, role="system"):
     return [{"role": role, "content": text}]
 
 
-class TestProductNameMasking(unittest.TestCase):
-    """实测会触发 400 的产品名，屏蔽后必须消失。"""
+class TestPrimarySentenceRewrites(unittest.TestCase):
+    """primary: 只改写整句，保留产品名。"""
 
-    def test_dsh_identity_sentence(self):
-        """主凶: `You are an AI agent powered by DeepSeek Harness.`
-
-        实测: 原句 400；换成 `powered by ###.` 200。
-        """
+    def test_dsh_identity_keeps_name(self):
         msgs = _sys("You are an AI agent powered by DeepSeek Harness.")
         r = sanitize_messages(msgs)
         self.assertEqual(r["changed"], 1)
-        out = msgs[0]["content"]
-        self.assertNotIn("DeepSeek", out)
-        self.assertNotIn("Harness", out)
-        self.assertIn(MASK, out)
-        # 句子骨架保留（语义不丢）
-        self.assertTrue(out.startswith("You are an AI agent powered by"))
+        self.assertEqual(r["mode"], "primary")
+        self.assertEqual(msgs[0]["content"],
+                         "You are an AI agent built on DeepSeek Harness.")
+        self.assertIn("DeepSeek Harness", msgs[0]["content"])
 
-    def test_dsh_phrase_case_insensitive(self):
-        for text in ("powered by deepseek harness",
-                     "POWERED BY DEEPSEEK HARNESS"):
+    def test_dsh_identity_whitespace_and_case_variants(self):
+        for text in (
+            "you are an ai agent powered by deepseek harness.",
+            "You are an AI agent powered by Deep Seek Harness.",
+            "You are an AI agent powered by the DeepSeek Harness.",
+        ):
             out, hits = _sanitize_text(text)
-            self.assertNotIn("deepseek", out.lower())
-            self.assertNotIn("harness", out.lower())
-            self.assertTrue(hits)
+            self.assertNotIn("powered by", out.lower())
+            self.assertIn("DeepSeek Harness", out)
+            self.assertTrue(hits, text)
 
-    def test_claude_code_sentence(self):
-        msgs = _sys("You are Claude Code, Anthropic's official CLI for Claude.")
+    def test_web_gui_sentence_keeps_name(self):
+        raw = ("You are interacting with the user through the DeepSeek Harness "
+               "Web GUI whose URL the runtime context names.")
+        msgs = _sys(raw)
+        r = sanitize_messages(msgs)
+        self.assertEqual(r["changed"], 1)
+        self.assertEqual(
+            msgs[0]["content"],
+            "You are interacting with the user via the DeepSeek Harness Web GUI "
+            "whose URL the runtime context names.")
+        self.assertIn("DeepSeek Harness", msgs[0]["content"])
+
+    def test_claude_official_sentence(self):
+        raw = "You are Claude Code, Anthropic's official CLI for Claude."
+        msgs = _sys(raw)
+        r = sanitize_messages(msgs)
+        self.assertEqual(r["changed"], 1)
+        self.assertEqual(msgs[0]["content"],
+                         "You are Claude Code, Anthropic's CLI for Claude.")
+        self.assertIn("Claude Code", msgs[0]["content"])
+        self.assertIn("Anthropic", msgs[0]["content"])
+
+    def test_claude_official_curly_apostrophe(self):
+        raw = "You are Claude Code, Anthropic\u2019s official CLI for Claude."
+        out, hits = _sanitize_text(raw)
+        self.assertEqual(out, "You are Claude Code, Anthropic's CLI for Claude.")
+        self.assertTrue(hits)
+
+    def test_main_branch_sentence(self):
+        raw = "Main branch (you will usually use this for PRs)"
+        msgs = _sys(raw)
+        r = sanitize_messages(msgs)
+        self.assertEqual(r["changed"], 1)
+        self.assertEqual(msgs[0]["content"], "Main branch (usually used for PRs)")
+        self.assertTrue(msgs[0]["content"].startswith("Main branch"))
+
+    def test_file_reference_prompt(self):
+        raw = ("Tokens prefixed with @ are paths the user explicitly referenced. "
+               "Relative paths resolve from the workspace root; "
+               "absolute paths identify files or directories on the host.")
+        msgs = _sys(raw)
         r = sanitize_messages(msgs)
         self.assertEqual(r["changed"], 1)
         out = msgs[0]["content"]
-        for name in ("Claude", "Anthropic"):
-            self.assertNotIn(name, out)
-        self.assertEqual(out, "You are ###, ###'s official CLI for ###.")
-
-    def test_codex_and_openai(self):
-        msgs = _sys("Codex CLI is an open source project led by OpenAI.")
-        sanitize_messages(msgs)
-        out = msgs[0]["content"]
-        self.assertNotIn("Codex", out)
-        self.assertNotIn("OpenAI", out)
-
-    def test_codex_internal_id(self):
-        out, _ = _sanitize_text("You are running as codex_cli_rs.")
-        self.assertNotIn("codex_cli_rs", out)
-
-    def test_trae_and_codebuddy(self):
-        """master 点名要求屏蔽 trae。"""
-        for text, name in (
-            ("You are Trae AI, an AI assistant by ByteDance.", "Trae"),
-            ("You are CodeBuddy, an AI assistant by Tencent.", "CodeBuddy"),
-        ):
-            msgs = _sys(text)
-            r = sanitize_messages(msgs)
-            self.assertEqual(r["changed"], 1, f"未命中: {text}")
-            self.assertNotIn(name, msgs[0]["content"])
-
-    def test_other_clients(self):
-        for text, name in (
-            ("You are Cursor, an AI coding assistant.", "Cursor"),
-            ("You are aider, an AI pair programmer.", "Aider"),
-            ("You are Gemini CLI, an AI agent.", "Gemini"),
-            ("You are GitHub Copilot, an AI pair programmer.", "Copilot"),
-            ("You are Cline, an AI coding agent.", "Cline"),
-            ("You are Windsurf Cascade.", "Windsurf"),
-            ("You are OpenHands.", "OpenHands"),
-        ):
-            msgs = _sys(text)
-            r = sanitize_messages(msgs)
-            self.assertEqual(r["changed"], 1, f"未命中: {text}")
-            self.assertNotIn(name, msgs[0]["content"])
+        self.assertNotIn("Tokens prefixed with @", out)
+        self.assertNotIn("Relative paths resolve from", out)
+        self.assertIn("@-prefixed tokens", out)
+        self.assertIn("resolved against the workspace root", out)
+        self.assertIn("absolute paths identify files or directories on the host", out)
 
     def test_billing_header_removed_entirely(self):
-        """计费头整行删除（不是替换成 ###）。
-
-        ★ 回归守卫: 曾因 Anthropic 规则先于本规则执行，把行名改成
-          `x-###-billing-header`，导致整行删除规则失配。
-        """
         msgs = _sys("x-anthropic-billing-header: abc123\nYou are helpful.")
         r = sanitize_messages(msgs)
         self.assertEqual(r["changed"], 1)
         out = msgs[0]["content"]
         self.assertNotIn("billing", out)
-        self.assertNotIn("x-###", out)
-        self.assertIn("You are helpful.", out)
+        self.assertNotIn(MASK, out)
+        self.assertEqual(out, "You are helpful.")
+
+    def test_bare_product_names_untouched(self):
+        """裸产品名实测 200，primary 绝不能屏蔽或改写。"""
+        text = ("DeepSeek Harness, Claude Code, Claude, Anthropic, Codex CLI, "
+                "codex_cli_rs, Codex, OpenAI, Trae, CodeBuddy, Cursor, Aider, "
+                "Gemini CLI, Gemini, GitHub Copilot, Copilot, Cline, Windsurf "
+                "Cascade, Windsurf, OpenHands, OpenCode")
+        out, hits = _sanitize_text(text)
+        self.assertEqual(out, text)
+        self.assertEqual(hits, [])
+
+    def test_other_dsh_sentence_with_bare_name_untouched(self):
+        """真实 DSH prompt 里的 runtime checkout 句当前不拦，不应误改。"""
+        text = ("The runtime context names the DeepSeek Harness implementation "
+                "checkout. Use pwd to determine the current working directory.")
+        out, hits = _sanitize_text(text)
+        self.assertEqual(out, text)
+        self.assertEqual(hits, [])
+
+    def test_common_words_not_rewritten(self):
+        text = ("You are an agent and an assistant. Write code, use the CLI, "
+                "check the repository and the branch.")
+        out, hits = _sanitize_text(text)
+        self.assertEqual(out, text)
+        self.assertEqual(hits, [])
 
 
 class TestRoleScoping(unittest.TestCase):
-    """角色白名单：system / assistant / tool 屏蔽；user 是用户真实输入，绝不动。"""
+    """primary: system/assistant 扫描；user/tool 是真实内容，不动。"""
 
     def test_user_content_untouched(self):
-        msgs = [{"role": "user",
-                 "content": "You are Claude Code, Anthropic's official CLI for Claude."}]
+        raw = "You are an AI agent powered by DeepSeek Harness."
+        msgs = _sys(raw, role="user")
         r = sanitize_messages(msgs)
         self.assertEqual(r["changed"], 0)
-        self.assertIn("Claude", msgs[0]["content"])
+        self.assertEqual(msgs[0]["content"], raw)
 
-    def test_tool_is_sanitized(self):
-        """★ tool 消息夹带产品名同样会被上游 400，必须屏蔽。
-
-        真实事故：一条 579 条消息的请求被拦，触发词全在 tool 里
-        （抓来的 issue 全文 / 同步文档里逐字列出的指纹 / grep 源码的输出）。
-        """
-        msgs = [{"role": "tool", "tool_call_id": "c1",
-                 "content": "You are an AI agent powered by DeepSeek Harness."}]
+    def test_tool_content_untouched_in_primary(self):
+        raw = "You are an AI agent powered by DeepSeek Harness."
+        msgs = [{"role": "tool", "tool_call_id": "c1", "content": raw}]
         r = sanitize_messages(msgs)
-        self.assertEqual(r["changed"], 1)
-        self.assertNotIn("DeepSeek", msgs[0]["content"])
+        self.assertEqual(r["changed"], 0)
+        self.assertEqual(msgs[0]["content"], raw)
 
-    def test_assistant_is_sanitized(self):
+    def test_tool_official_sentence_repeated_untouched(self):
+        raw = "You are an AI agent powered by DeepSeek Harness.\n" * 100
+        msgs = [{"role": "tool", "tool_call_id": "c1", "content": raw}]
+        r = sanitize_messages(msgs)
+        self.assertEqual(r["changed"], 0)
+        self.assertEqual(msgs[0]["content"], raw)
+
+    def test_assistant_is_rewritten(self):
         msgs = [{"role": "assistant",
                  "content": "You are an AI agent powered by DeepSeek Harness."}]
         r = sanitize_messages(msgs)
         self.assertEqual(r["changed"], 1)
+        self.assertEqual(msgs[0]["content"],
+                         "You are an AI agent built on DeepSeek Harness.")
 
 
-class TestSystemPromptFingerprintRewrite(unittest.TestCase):
-    """★ 2026-10-27 第二轮：黑名单不止产品名 —— DSH 的**整句**提示词也会被拦。
+class TestFallbackMode(unittest.TestCase):
+    """fallback: 整句改写之后追加产品名全屏蔽；仅 11128 兜底使用。"""
 
-    实测（直打上游）：
-      `Tokens prefixed with @ ... Relative paths resolve from the workspace root`
-      两句**连读** → 400；单独任一句 → 200；把任一词/空白改掉 → 200；
-      user 角色 → 200；assistant / tool → 400。
-    所以按「整句同义改写」处理，不抹成 ###（否则模型读不懂文件引用指令）。
-    """
-
-    RAW = ("Tokens prefixed with @ are paths the user explicitly referenced. "
-           "Relative paths resolve from the workspace root; "
-           "absolute paths identify files or directories on the host.")
-
-    def test_file_reference_prompt_rewritten(self):
-        msgs = _sys(self.RAW)
-        r = sanitize_messages(msgs)
+    def test_tool_masked_in_fallback(self):
+        msgs = [{"role": "tool", "tool_call_id": "c1",
+                 "content": "DeepSeek Harness and Claude Code"}]
+        r = sanitize_messages(msgs, mode="fallback")
         self.assertEqual(r["changed"], 1)
+        self.assertEqual(r["mode"], "fallback")
+        self.assertEqual(msgs[0]["content"], f"{MASK} and {MASK}")
+        self.assertTrue(any(h.startswith("兜底:") for h in r["hits"]))
+
+    def test_fallback_rewrites_then_masks(self):
+        msgs = _sys("You are an AI agent powered by DeepSeek Harness.")
+        r = sanitize_messages(msgs, mode="fallback")
+        self.assertEqual(msgs[0]["content"],
+                         f"You are an AI agent built on {MASK}.")
+        self.assertNotIn("DeepSeek", msgs[0]["content"])
+        self.assertTrue(r["changed"])
+
+    def test_fallback_user_untouched(self):
+        raw = "DeepSeek Harness"
+        msgs = _sys(raw, role="user")
+        r = sanitize_messages(msgs, mode="fallback")
+        self.assertEqual(r["changed"], 0)
+        self.assertEqual(msgs[0]["content"], raw)
+
+    def test_fallback_removes_billing_header_and_rewrites(self):
+        msgs = _sys("x-anthropic-billing-header: abc\n"
+                    "You are Claude Code, Anthropic's official CLI for Claude.")
+        sanitize_messages(msgs, mode="fallback")
         out = msgs[0]["content"]
-        self.assertNotIn(
-            "Tokens prefixed with @ are paths the user explicitly referenced. "
-            "Relative paths resolve from the workspace root", out)
-        # 句意保留：后半段指令原样在
-        self.assertIn(
-            "absolute paths identify files or directories on the host", out)
-        self.assertIn("@-prefixed tokens", out)
-        self.assertIn("resolved against the workspace root", out)
-
-    def test_rewrite_is_idempotent(self):
-        msgs = _sys(self.RAW)
-        sanitize_messages(msgs)
-        first = msgs[0]["content"]
-        self.assertEqual(sanitize_messages(msgs)["changed"], 0)
-        self.assertEqual(msgs[0]["content"], first)
-
-    def test_rewrite_user_untouched(self):
-        """user 是用户真实输入 —— 实测把手写指纹句发进 user 上游并不拦。"""
-        msgs = _sys(self.RAW, role="user")
-        self.assertEqual(sanitize_messages(msgs)["changed"], 0)
-        self.assertEqual(msgs[0]["content"], self.RAW)
-
-    def test_rewrite_in_tool_message(self):
-        """实测 tool 消息里的指纹句同样 400，必须一起改写。"""
-        msgs = [{"role": "tool", "tool_call_id": "c1", "content": self.RAW}]
-        self.assertEqual(sanitize_messages(msgs)["changed"], 1)
+        self.assertNotIn("billing", out)
+        self.assertNotIn("Anthropic", out)
+        self.assertNotIn("Claude", out)
+        self.assertEqual(out, f"You are {MASK}, {MASK}'s CLI for {MASK}.")
 
 
 class TestIdempotentAndStructure(unittest.TestCase):
-    def test_idempotent(self):
-        """屏蔽后的文本不再含产品名，重复调用零副作用。"""
+    def test_idempotent_primary(self):
         msgs = _sys("You are Claude Code, Anthropic's official CLI for Claude.")
         sanitize_messages(msgs)
         first = msgs[0]["content"]
@@ -200,16 +217,25 @@ class TestIdempotentAndStructure(unittest.TestCase):
         self.assertEqual(r2["changed"], 0)
         self.assertEqual(msgs[0]["content"], first)
 
+    def test_idempotent_fallback(self):
+        msgs = _sys("DeepSeek Harness and Claude Code")
+        sanitize_messages(msgs, mode="fallback")
+        first = msgs[0]["content"]
+        r2 = sanitize_messages(msgs, mode="fallback")
+        self.assertEqual(r2["changed"], 0)
+        self.assertEqual(msgs[0]["content"], first)
+
     def test_multimodal_content(self):
-        """多模态数组只改 text 段，image 段保持原样。"""
         msgs = [{"role": "system", "content": [
-            {"type": "text", "text": "You are an AI agent powered by DeepSeek Harness."},
+            {"type": "text",
+             "text": "You are an AI agent powered by DeepSeek Harness."},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
         ]}]
         r = sanitize_messages(msgs)
         self.assertEqual(r["changed"], 1)
         segs = msgs[0]["content"]
-        self.assertNotIn("DeepSeek", segs[0]["text"])
+        self.assertEqual(segs[0]["text"],
+                         "You are an AI agent built on DeepSeek Harness.")
         self.assertEqual(segs[1]["type"], "image_url")
 
     def test_clean_messages_untouched(self):
@@ -218,26 +244,40 @@ class TestIdempotentAndStructure(unittest.TestCase):
         self.assertEqual(r["changed"], 0)
         self.assertEqual(msgs[0]["content"], "You are a helpful assistant.")
 
-    def test_common_words_not_masked(self):
-        """通用技术词不能被误伤（agent / assistant / code / cli 等）。"""
-        text = ("You are an agent and an assistant. Write code, use the CLI, "
-                "check the repository and the branch.")
-        out, hits = _sanitize_text(text)
-        self.assertEqual(out, text)
-        self.assertEqual(hits, [])
-
     def test_sanitize_body_keeps_other_fields(self):
         body = {"model": "wb-deepseek-v4.1-flash", "stream": True,
+                "messages": _sys("DeepSeek Harness")}
+        r = sanitize_body(body)
+        self.assertEqual(r["changed"], 0)
+        self.assertEqual(body["model"], "wb-deepseek-v4.1-flash")
+        self.assertTrue(body["stream"])
+        self.assertEqual(body["messages"][0]["content"], "DeepSeek Harness")
+
+    def test_sanitize_body_primary_rewrites_identity(self):
+        body = {"model": "x",
                 "messages": _sys("You are an AI agent powered by DeepSeek Harness.")}
         r = sanitize_body(body)
         self.assertEqual(r["changed"], 1)
-        self.assertEqual(body["model"], "wb-deepseek-v4.1-flash")
-        self.assertTrue(body["stream"])
+        self.assertEqual(body["messages"][0]["content"],
+                         "You are an AI agent built on DeepSeek Harness.")
+
+    def test_sanitize_body_fallback_mode(self):
+        body = {"messages": _sys("DeepSeek Harness")}
+        r = sanitize_body(body, mode="fallback")
+        self.assertEqual(r["changed"], 1)
+        self.assertEqual(body["messages"][0]["content"], MASK)
 
     def test_sanitize_body_tolerates_missing_messages(self):
-        self.assertEqual(sanitize_body({})["changed"], 0)
-        self.assertEqual(sanitize_body({"messages": None})["changed"], 0)
-        self.assertEqual(sanitize_body({"messages": "not-a-list"})["changed"], 0)
+        for body in ({}, {"messages": None}, {"messages": "not-a-list"}):
+            self.assertEqual(sanitize_body(body)["changed"], 0)
+
+    def test_invalid_mode(self):
+        with self.assertRaises(ValueError):
+            sanitize_messages([], mode="bogus")
+        with self.assertRaises(ValueError):
+            sanitize_body({}, mode="bogus")
+        with self.assertRaises(ValueError):
+            _sanitize_text("x", mode="bogus")
 
 
 class TestUpstreamBodyNoSideEffect(unittest.TestCase):
@@ -246,13 +286,41 @@ class TestUpstreamBodyNoSideEffect(unittest.TestCase):
     Auto 路由链会用同一个 body 依次试多个模型，留下副作用会污染后续尝试。
     """
 
-    def test_caller_body_unchanged(self):
+    def test_primary_leaves_bare_names_and_caller_body(self):
         from providers.workbuddy import _to_upstream_body
-        original = "You are an AI agent powered by DeepSeek Harness."
-        body = {"model": "wb-deepseek-v4.1-flash",
+        original = "DeepSeek Harness"
+        body = {"model": "wb-deepseek-v4-flash",
                 "messages": [{"role": "system", "content": original}]}
         up = _to_upstream_body(body, "deepseek-v4-flash", None)
-        self.assertNotIn("DeepSeek", up["messages"][0]["content"])
+        self.assertEqual(up["messages"][0]["content"], original)
+        self.assertEqual(body["messages"][0]["content"], original)
+        self.assertTrue(up["stream"])
+
+    def test_primary_rewrites_identity_without_mutating_caller(self):
+        from providers.workbuddy import _to_upstream_body
+        original = "You are an AI agent powered by DeepSeek Harness."
+        body = {"model": "wb-deepseek-v4-flash",
+                "messages": [{"role": "system", "content": original}]}
+        up = _to_upstream_body(body, "deepseek-v4-flash", None)
+        self.assertEqual(up["messages"][0]["content"],
+                         "You are an AI agent built on DeepSeek Harness.")
+        self.assertEqual(body["messages"][0]["content"], original)
+
+    def test_fallback_body_masks_without_mutating_primary(self):
+        from providers.workbuddy import (
+            _fallback_upstream_body, _to_upstream_body,
+        )
+        original = "You are an AI agent powered by DeepSeek Harness."
+        body = {"model": "wb-deepseek-v4-flash",
+                "messages": [{"role": "system", "content": original}]}
+        up = _to_upstream_body(body, "deepseek-v4-flash", None)
+        primary_text = up["messages"][0]["content"]
+        self.assertEqual(primary_text,
+                         "You are an AI agent built on DeepSeek Harness.")
+        fb = _fallback_upstream_body(up)
+        self.assertEqual(fb["messages"][0]["content"],
+                         f"You are an AI agent built on {MASK}.")
+        self.assertEqual(up["messages"][0]["content"], primary_text)
         self.assertEqual(body["messages"][0]["content"], original)
 
 

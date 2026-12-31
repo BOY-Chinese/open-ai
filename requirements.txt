@@ -2,3 +2,5 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 httpx>=0.27
 playwright>=1.44
+# DevEco Code 登录助手 --import-local 读取本机 CLI 双层 AES-256-GCM 凭据
+cryptography>=42

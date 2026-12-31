@@ -81,7 +81,8 @@ class CreditsApiTest(unittest.TestCase):
         # 2026-10：新增 Qoder 国内/国际 + 华为云 CodeArts 三平台
         # （签到入账由 scripts/signin_all.py --new-only 写入 gain 表）
         self.assertEqual(keys, ['trae', 'workbuddy', 'workbuddy_intl', 'loomy',
-                                'qoder_cn', 'qoder_intl', 'codearts'])
+                                'qoder_cn', 'qoder_intl', 'codearts', 'deveco',
+                                'joycode'])
         self.assertEqual(api.platform_label('workbuddy_intl'), 'WorkBuddy 国际')
         # 每个平台都带前端要用的字段
         for p in api.platforms():
@@ -216,7 +217,8 @@ class CreditsApiTest(unittest.TestCase):
         # platforms/accounts 在过滤时仍返回全集, 前端下拉与图例才稳定
         self.assertEqual([p['key'] for p in ov['platforms']],
                          ['trae', 'workbuddy', 'workbuddy_intl', 'loomy',
-                          'qoder_cn', 'qoder_intl', 'codearts'])
+                          'qoder_cn', 'qoder_intl', 'codearts', 'deveco',
+                          'joycode'])
 
     def test_overview_platform_filter_narrows_numbers(self):
         ov = api.overview(start=DAY, end=DAY, platform='workbuddy_intl')
@@ -224,7 +226,7 @@ class CreditsApiTest(unittest.TestCase):
         self.assertAlmostEqual(ov['gains']['total'], 100.0)
         self.assertEqual({x['platform'] for x in ov['usage_daily']},
                          {'workbuddy_intl'})
-        self.assertEqual(len(ov['platforms']), 7)      # 图例仍全量
+        self.assertEqual(len(ov['platforms']), 9)      # 图例仍全量
 
     def test_overview_is_json_serializable(self):
         """前端契约: 必须能直接 json.dumps。"""
@@ -272,7 +274,7 @@ class NoDatabaseTest(unittest.TestCase):
         ov = api.overview(start='2026-09-01', end='2026-09-11')
         self.assertFalse(ov['has_data'])
         # 平台枚举不依赖库, 始终可用
-        self.assertEqual(len(ov['platforms']), 7)
+        self.assertEqual(len(ov['platforms']), 9)
 
 
 class DayHelpersTest(unittest.TestCase):
@@ -297,6 +299,92 @@ class DayHelpersTest(unittest.TestCase):
         self.assertEqual(api.day_str(api.parse_day(e)), e)
         d0 = api.parse_day(s)
         self.assertEqual((api.parse_day(e) - d0) // 86400, 6)
+
+
+class DevEcoCreditDisplayTest(unittest.TestCase):
+    """DevEco 展示口径：500 积分 = 5 亿 tokens（1 积分 = 1,000,000 tokens）。
+
+    库里存原始 token 增量（快照差值），所有聚合/流水输出在 credits_api 统一折成积分。
+    用独立临时库，不继承上面的夹具（否则会把全套用例再跑一遍）。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, 'usage_history.db')
+        self.cfg = os.path.join(self.tmp, 'config.json')
+        self._orig_db = api.DB_PATH
+        self._orig_cfg = api.OPENAI_CFG
+        api.DB_PATH = self.db
+        api.OPENAI_CFG = self.cfg
+        with open(self.cfg, 'w', encoding='utf-8') as f:
+            json.dump({'providers': {
+                '###': {'accounts': [{'uid': 't-1', 'name': 'TRAE甲'}]},
+                'deveco': {'accounts': [{'uid': 'dv-1', 'name': 'DevEco乙'}]},
+            }}, f, ensure_ascii=False)
+        import usage_collector as U
+        conn = sqlite3.connect(self.db)
+        U.db_init(conn)
+        conn.commit()
+        conn.close()
+        self._seed_deveco()
+
+    def tearDown(self):
+        api.DB_PATH = self._orig_db
+        api.OPENAI_CFG = self._orig_cfg
+
+    def _seed_deveco(self):
+        conn = sqlite3.connect(self.db)
+        conn.executemany(
+            'INSERT OR REPLACE INTO usage (platform,uid,entry_id,ts,model,credits,cost_money,'
+            'input_tok,output_tok,cache_tok,source,session_id,preview,extra,collected_at) '
+            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            [('deveco', 'dv-1', 'quota-day-2026-09-11', _ts(DAY, 13), '', 52_000_000.0, None,
+              0, 0, 0, 'quota-delta', None, None, '{}', 0),
+             ('###', 't-1', 'e9', _ts(DAY, 14), 'm-###', 5.0, 0.1, 0, 0, 0, 's', '', '', '{}', 0)])
+        conn.commit()
+        conn.close()
+
+    def test_rows_convert_tokens_to_credits(self):
+        self._seed_deveco()
+        rows = [r for r in api.usage_rows(DAY, DAY) if r['platform'] == 'deveco']
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]['credits'], 52.0, places=4)
+        # 其他通道不受影响
+        other = [r for r in api.usage_rows(DAY, DAY) if r['platform'] == '###']
+        self.assertEqual(len(other), 1)
+        self.assertAlmostEqual(other[0]['credits'], 5.0)
+
+    def test_daily_convert_and_total(self):
+        self._seed_deveco()
+        d = {x['platform']: x['credits'] for x in api.usage_daily(DAY, DAY)}
+        self.assertAlmostEqual(d['deveco'], 52.0, places=4)
+        s = api.usage_summary(DAY, DAY)
+        self.assertAlmostEqual(s['total'], 5.0 + 52.0, places=4)
+        byp = {x['platform']: x['credits'] for x in s['by_platform']}
+        self.assertAlmostEqual(byp['deveco'], 52.0, places=4)
+
+    def test_overview_and_breakdown_convert(self):
+        self._seed_deveco()
+        ov = api.overview(start=DAY, end=DAY, platform='deveco')
+        self.assertAlmostEqual(ov['usage']['total'], 52.0, places=4)
+        self.assertAlmostEqual(ov['net']['spent'], 52.0, places=4)
+        self.assertAlmostEqual(ov['usage_daily'][0]['credits'], 52.0, places=4)
+        rows = api.account_breakdown(DAY, DAY, platform='deveco')
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]['spent'], 52.0, places=4)
+        self.assertAlmostEqual(rows[0]['net'], -52.0, places=4)
+
+    def test_ratio_constants_match(self):
+        self.assertEqual(api.DEVECO_TOKENS_PER_CREDIT, 1_000_000.0)
+        # 满池 5 亿 tokens → 500 积分
+        self.assertEqual(api._display_credits('deveco', 500_000_000), 500.0)
+        self.assertEqual(api._display_credits('workbuddy', 500.0), 500.0)
+
+    def test_zero_delta_not_shown_as_gain(self):
+        self._seed_deveco()
+        ov = api.overview(start=DAY, end=DAY, platform='deveco')
+        self.assertAlmostEqual(ov['gains']['total'], 0.0)
+        self.assertAlmostEqual(ov['usage']['total_count'], 1)
 
 
 if __name__ == '__main__':

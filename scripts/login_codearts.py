@@ -55,6 +55,7 @@ except Exception:  # 源码态
             sys.path.insert(0, _p)
     import app_paths as _ap
 
+_ap.ensure_direct_connect()   # 忽略环境变量里失效的代理 (见 app_paths)
 _ROOT = _ap.ROOT
 _HERE = _ap.SCRIPTS_DIR
 for _p in (_ROOT, _HERE):

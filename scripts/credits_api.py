@@ -109,9 +109,34 @@ PLATFORMS = (
      'provider': 'qoder_intl', 'color': '#16336E'},
     {'key': 'codearts', 'label': 'CodeArts', 'short': 'CodeArts',
      'provider': 'codearts', 'color': '#C81E28'},
+    # 2026-12 新增 DevEco Code（华为 CodeGenie）：无签到/无积分，用量由
+    # usage_collector 按每日 token 共享池的「累计已用」差值入账（platform=deveco）。
+    {'key': 'deveco', 'label': 'DevEco', 'short': 'DevEco',
+     'provider': 'deveco', 'color': '#0D9488'},
+    # 2026-12 新增 JoyCode（京东）：套餐积分，无签到；用量由 usage_collector
+    # 按 get_newpoint_ide 的累计 used 差值入账（platform=joycode）。
+    {'key': 'joycode', 'label': 'JoyCode', 'short': 'JoyCode',
+     'provider': 'joycode', 'color': '#F472B6'},
 )
 PLATFORM_KEYS = tuple(p['key'] for p in PLATFORMS)
 _BY_KEY = {p['key']: p for p in PLATFORMS}
+
+# DevEco Code 的额度以 token 计，展示口径统一折成积分：
+#   **500 积分 = 5 亿 tokens**，即 1 积分 = 1,000,000 tokens。
+# 采集器往 usage 表写的是原始 token 数（quota 快照差值），这样快照与重置
+# 基线不受展示换算影响；所有聚合/流水输出在这里换算成积分，前端无需感知。
+DEVECO_TOKENS_PER_CREDIT = 1_000_000.0
+
+
+def _display_credits(platform, raw):
+    """把流水库里的原始 credits 换算成展示积分（仅 DevEco 需要）。"""
+    try:
+        value = float(raw or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    if platform == 'deveco':
+        return round(value / DEVECO_TOKENS_PER_CREDIT, 4)
+    return value
 
 # ---- 消耗「估算兜底」(2026-11-11) --------------------------------------
 # 上游 Loomy 台账会整段停写再批量补（实测冻结 19 小时），期间看板拿不到消耗。
@@ -425,7 +450,7 @@ def usage_rows(start=None, end=None, platform=None, uid=None, limit=2000):
             'uid': r['uid'],
             'account': _label_for(plat, r['uid'], nm),
             'model': (r['model'] or '') if not is_est else '（余额折算·估算）',
-            'credits': float(r['credits'] or 0),
+            'credits': _display_credits(plat, r['credits']),
             'cost_money': float(r['cost_money'] or 0),
             'source': r['source'] or '',
             'preview': (r['preview'] or '') if not is_est
@@ -465,7 +490,8 @@ def usage_daily(start=None, end=None, platform=None):
         conn.close()
     folded = _fold_estimate_daily(
         [{'day': r['d'], 'platform': r['platform'],
-          'credits': float(r['c'] or 0), 'count': int(r['n'] or 0)} for r in rows])
+          'credits': _display_credits(r['platform'], r['c']),
+          'count': int(r['n'] or 0)} for r in rows])
     return folded
 
 
@@ -521,10 +547,11 @@ def usage_summary(start=None, end=None, platform=None):
         plat = r['platform']
         if plat in ESTIMATE_PLATFORMS:
             continue
-        ledger[plat] = (float(r['c'] or 0), int(r['n'] or 0))
+        ledger[plat] = (_display_credits(plat, r['c']), int(r['n'] or 0))
     folded = _fold_estimate_daily(
         [{'day': r['d'], 'platform': r['platform'],
-          'credits': float(r['c'] or 0), 'count': int(r['n'] or 0)} for r in daily])
+          'credits': _display_credits(r['platform'], r['c']),
+          'count': int(r['n'] or 0)} for r in daily])
     totals, counts = {}, {}
     for r in folded:
         plat = r['platform']
@@ -547,7 +574,7 @@ def usage_summary(start=None, end=None, platform=None):
     by_m_out = [{'platform': r['platform'],
                  'platform_label': platform_label(r['platform']),
                  'model': r['model'] or '',
-                 'credits': round(float(r['c'] or 0), 4),
+                 'credits': round(_display_credits(r['platform'], r['c']), 4),
                  'count': int(r['n'] or 0)} for r in by_m]
     for plat, diff in sorted(extra.items(), key=lambda kv: order.get(kv[0], 99)):
         by_m_out.append({'platform': plat, 'platform_label': platform_label(plat),
@@ -746,13 +773,14 @@ def account_breakdown(start=None, end=None, platform=None):
     out = []
     for r in spent:
         g = gmap.pop((r['platform'], r['uid']), 0.0)
+        spent_credit = _display_credits(r['platform'], r['c'])
         out.append({'platform': r['platform'],
                     'platform_label': platform_label(r['platform']),
                     'uid': r['uid'],
                     'account': _label_for(r['platform'], r['uid'], nm),
-                    'spent': round(float(r['c'] or 0), 4),
+                    'spent': round(spent_credit, 4),
                     'gained': round(g, 4),
-                    'net': round(g - float(r['c'] or 0), 4),
+                    'net': round(g - spent_credit, 4),
                     'count': int(r['n'] or 0)})
     # 只有获取、没有消耗的账号也要出现
     for (plat, uid), g in gmap.items():

@@ -24,6 +24,10 @@ const { crc32 } = require('zlib');
 
 const V3_ORIGIN = 'https://api5-normal.mchost.guru';
 const V3_PATH = '/api/agent/v3/create_agent_task';
+// agent-v3 每轮消费的结算接口（magpie / trae2api-hub 同款）：
+// 上游的 query_user_usage_group_by_session 流水里没有 create_agent_task 的轮次，
+// 只有按 session_id 读 get_session_usage 才能拿到 credits_by_source / 精确 token。
+const USAGE_PATH = '/api/v1/commercial/get_session_usage';
 // 与 0.2.83 捕获的官方客户端一致；改版本头可能改变模型目录/可用性。
 const V3_CLIENT = { version: '3.4.38', code: '20261124' };
 const V3_APP_ID = '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
@@ -130,6 +134,11 @@ function authHeaders(acc, device, site, accept = 'application/json') {
     'Traceparent': `00-${trace}-${span}-01`,
     'X-Flow-Traceparent': `04-${trace}-${span}-01`,
     'X-Request-Id': 'req_' + randomUUID(),
+    // 2026-12-26 04:41 CST 起 CN 网关对 create_agent_task 增加准入检查：
+    // 缺 X-Helios 或 X-Medusa 任一即 403 4011 "access_rejected [U002]"（值任意，
+    // 两个必须同时带）。见 magpie-community/plugins#2998 / #3007。
+    'X-Helios': `1:${trace}:${span}`,
+    'X-Medusa': `m${span}`,
     'X-Trae-Request-Id': randomUUID(),
   };
 }
@@ -897,9 +906,114 @@ async function* parts(events, tools, { callId = () => randomUUID() } = {}) {
   yield { finish: out.length && finish !== 'length' ? 'tool_calls' : finish || 'stop' };
 }
 
+/**
+ * 解析 get_session_usage 响应（兼容顶层直接返回与 {data:{...}} 包装）。
+ * 返回 {credits, credits_by_source, input_token, output_token,
+ *       cache_read_token, cache_write_token, model_name, preview}；无有效数据返回 null。
+ */
+function parseSessionUsage(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  const code = data.code ?? payload.code;
+  if (code != null && String(code) !== '0') return null;
+  const bill = data.user_usage_group_by_session
+    || data.userUsageGroupBySession
+    || (data.credits_by_source || data.extra_info ? data : null);
+  if (!bill || typeof bill !== 'object') return null;
+  const info = bill.extra_info || bill.extraInfo || {};
+  const bySource = bill.credits_by_source || bill.creditsBySource || null;
+  let credits = null;
+  if (bySource && typeof bySource === 'object') {
+    const vals = Object.values(bySource)
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v));
+    if (vals.length) credits = vals.reduce((a, b) => a + b, 0);
+  }
+  if (credits == null) {
+    for (const key of ['credits_float', 'creditsFloat', 'credits_consumed',
+      'consumed_credits', 'credit_cost', 'credits_cost', 'amount_float', 'amountFloat']) {
+      const v = Number(bill[key]);
+      if (bill[key] != null && Number.isFinite(v)) { credits = v; break; }
+    }
+  }
+  credits = Number.isFinite(credits) ? credits : 0;
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const input = num(info.input_token ?? info.inputToken);
+  const output = num(info.output_token ?? info.outputToken);
+  const cacheRead = num(info.cache_read_token ?? info.cacheReadToken);
+  const cacheWrite = num(info.cache_write_token ?? info.cacheWriteToken);
+  // 空信封 = 上游还在异步落账；返回 null 让调用方继续等待而不是记 0 掩盖问题。
+  if (credits <= 0 && input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0) {
+    return null;
+  }
+  return {
+    credits,
+    credits_by_source: bySource && typeof bySource === 'object' ? bySource : null,
+    input_token: input,
+    output_token: output,
+    cache_read_token: cacheRead,
+    cache_write_token: cacheWrite,
+    model_name: String(bill.model_name || bill.modelName || ''),
+    preview: String(bill.user_input_preview || bill.userInputPreview || ''),
+  };
+}
+
+async function fetchSessionUsage(acc, sessionId, {
+  fetchImpl = null,
+  origin = V3_ORIGIN,
+  signal = null,
+} = {}) {
+  if (!sessionId || !acc || !acc.token) return null;
+  const doFetch = fetchImpl || globalThis.fetch;
+  if (typeof doFetch !== 'function') return null;
+  try {
+    const resp = await doFetch(String(origin).replace(/\/+$/, '') + USAGE_PATH, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Cloud-IDE-JWT ${acc.token}`,
+      },
+      body: JSON.stringify({ session_id: String(sessionId) }),
+      signal: signal || undefined,
+    });
+    if (!resp || !resp.ok) return null;
+    const text = await resp.text();
+    let payload;
+    try { payload = JSON.parse(text); } catch { return null; }
+    return parseSessionUsage(payload);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 轮询等待本轮结算落账（上游记账是异步的，常比回答晚 1s 以上）。
+ * 轮次使用全新随机 session_id，因此不存在“同一会话多轮需要做基线相减”的问题。
+ */
+async function waitSessionUsage(acc, sessionId, {
+  fetchImpl = null,
+  origin = V3_ORIGIN,
+  delays = [250, 500, 900, 1500, 2500],
+  signal = null,
+} = {}) {
+  let last = null;
+  for (let i = 0; i <= delays.length; i++) {
+    last = await fetchSessionUsage(acc, sessionId, { fetchImpl, origin, signal });
+    if (last) return last;
+    if (i < delays.length) {
+      await new Promise((resolve) => setTimeout(resolve, delays[i]));
+    }
+  }
+  return last;
+}
+
 module.exports = {
   V3_ORIGIN,
   V3_PATH,
+  USAGE_PATH,
   V3_CLIENT,
   V3_APP_ID,
   deriveDevice,
@@ -917,4 +1031,7 @@ module.exports = {
   tokensOf,
   mergeArgs,
   unwrapCall,
+  parseSessionUsage,
+  fetchSessionUsage,
+  waitSessionUsage,
 };

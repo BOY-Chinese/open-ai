@@ -37,6 +37,7 @@ except Exception:
 #   一律钉死安装根 (app_paths) 再派生; 源码态走 except 兜底, 行为不变。
 try:
     import app_paths as _ap
+    _ap.ensure_direct_connect()   # 忽略环境变量里失效的代理 (见 app_paths)
     OPENAI_ROOT = _ap.ROOT
 except Exception:  # 源码态: __file__ 是绝对路径, 兜底安全
     OPENAI_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,7 +89,13 @@ def post_json(url, headers, body=b'{}', timeout=15, method='POST'):
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        # 2026-12-31: 显式不用任何代理 —— 环境变量里可能残留失效的
+        # HTTP_PROXY(127.0.0.1:7897 等), 曾导致积分/倍率请求全部 WinError 10061。
+        # 见 app_paths.ensure_direct_connect。
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx))
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode('utf-8', 'replace')

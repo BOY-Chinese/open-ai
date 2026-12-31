@@ -577,8 +577,8 @@ class LoadAccountsFourChannelTest(unittest.TestCase):
         """
         self._rows()
         self.assertEqual(sorted(self.probe_calls),
-                         ['codearts', 'loomy', 'qoder_cn', 'qoder_intl',
-                          'workbuddy', 'workbuddy_intl'])
+                         ['codearts', 'deveco', 'joycode', 'loomy', 'qoder_cn',
+                          'qoder_intl', 'workbuddy', 'workbuddy_intl'])
 
 
 if __name__ == '__main__':

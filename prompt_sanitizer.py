@@ -1,111 +1,65 @@
 # -*- coding: utf-8 -*-
-"""提示词净化器 —— 屏蔽会触发上游「渠道校验」拦截的竞品产品名。
+"""提示词净化器 —— 只改写会触发 workbuddy 上游「渠道校验」的整句。
 
-## 为什么存在（2026-10-20 本机事故）
+## 背景（2026-10-20 首次事故，2026-12-27 复测修正）
 
-DSH 用 workbuddy 通道时请求被拒：
+workbuddy 上游对 **system / assistant** 消息里的特定整句做渠道校验，
+命中即返回 400 `code=11128`（"Illegal API invocation from an unapproved channel"）。
 
-    400 {"code":11128,"msg":"Illegal API invocation from an unapproved channel"}
+2026-12-27 直打上游复测得到的关键结论：
 
-`displayTips` 原文是 "This call failed channel verification, possibly because ..."
-—— 上游对**提示词内容**做竞品客户端身份扫描，命中即整单拦截，
-与 token / 账号 / 模型全部无关（实测 7 个模型全拦、两个账号全拦）。
+* **裸产品名不拦**：`DeepSeek Harness` / `Claude Code` / `Claude` / `Anthropic` /
+  `Codex` / `OpenAI` / `Trae` / `Cursor` 单独出现均为 200；
+  真正触发的是官方身份句 / DSH 系统提示词里的整句（见 `_REWRITES`）。
+* **只扫 system / assistant**：`user`、`tool`、`tool_calls` 参数实测不扫。
+  tool 消息里放官方句、甚至重复 100 次，仍为 200。
+* **空白与零宽字符会被归一化**：`Deep Seek Harness`、零宽空格版本仍 400；
+  ASCII / 弯引号间隔符、连字符、西里尔同形字可以打断匹配。
+* **上游会随 DSH 版本追加新整句**（例如 2026-12-27 发现的
+  `You are interacting with the user through the DeepSeek Harness Web GUI`）。
+  因此主路径用整句最小改写；provider 收到 11128 时再用旧的全屏蔽表兜底重试一次。
 
-## 策略：屏蔽产品名，而非改写句式（master 2026-10-21 定）
+## 当前策略
 
-早先的做法是把整句「改写」成等价句式（如 `AI agent` → `AI assistant`）。
-问题在于**必须精确命中句子**：上游一旦微调措辞（加/减一个词、换标点），
-改写规则就整条失效，而且每条改动都要重新抓包验证。
+* **primary（默认）**：只扫描 `system` / `assistant`，只做**整句最小改写**，
+  保留产品名原样。user / tool / tool_calls 一律不动 —— 这样 agent 从 tool
+  输出（grep / read 结果）里仍能读到真实产品名，模型也不会看到一片 `###`。
+* **fallback（仅 11128 兜底）**：扫描 `system` / `assistant` / `tool`，
+  在整句改写之后追加旧的「产品名 → ###」屏蔽表。只有主路径被上游拒绝时才用。
+* **幂等**：改写后的文本不再命中规则。
+* **可审计**：每次改写 / 兜底都写日志。
 
-现改为**统一屏蔽产品名**：把竞品产品名一律替换成 `###`。
+## 历史说明（已废弃）
 
-    You are an AI agent powered by DeepSeek Harness.  →  ... powered by ###.
-    You are Claude Code, Anthropic's official CLI for Claude.
-                                                     →  You are ###, ###'s official CLI for ###.
-
-这样做的依据（2026-10-21 实测）：
-
-* `AI agent powered by DeepSeek Harness.` 原句 → **400**
-* `AI agent powered by ###.`             → **200** ✅
-* 只屏蔽 `DeepSeek`、只屏蔽 `Harness`，同样 **200**
-  → 说明上游扫的是**产品名本身**，去掉任一半就足以放行，不必猜句式。
-* `You are ###, ###'s official CLI for ###.` → **200**（Claude Code 官方句）
-* `You are ###, an AI assistant by ###.`     → **200**（CodeBuddy / Trae 官方句）
-
-## 2026-10-27 第二轮：黑名单不止产品名，还有 DSH 的**整句**提示词
-
-产品名全部屏蔽后仍 400，直打上游逐段二分定位到 DSH 0.2.1-rc.2 新增的
-`dsh-file-reference` 提示词（`FILE_REFERENCE_PROMPT`）前两句：
-
-    Tokens prefixed with @ are paths the user explicitly referenced.
-    Relative paths resolve from the workspace root
-
-实测边界（2026-10-27，逐条直打上游）：
-
-| 形态 | 结果 |
-|---|---|
-| 上述两句**连读**（111 字符，含中间的句号+空格） | 400 |
-| 只发前一句 / 只发后一句 | 200 |
-| 两句之间换行代替空格 | 200 |
-| 把 `Tokens`→`Paths`、`explicitly`删掉、`@`→`at-sign` 等任一处改措辞 | 200 |
-| 同样的句子放进 `user` 消息 | 200 |
-| 放进 `assistant` / `tool` 消息 | 400 |
-
-结论：上游用的是一张**逐字子串**黑名单，条目既包括产品名，也包括 DSH
-系统提示词里的新句子（上游在跟着 DSH 版本补条目）。所以净化不能只盯产品名，
-还要能对「已进黑名单的整句」做**同义改写**（见 `_REWRITES`）。
-
-## 设计原则
-
-* **只屏蔽产品名**，句子骨架（You are / powered by / the CLI for）原样保留，
-  模型仍能理解「你是一个由某方提供的助手」，语义损失最小。
-* **整句指纹用同义改写**，不用「插零宽字符/前置空格」这类绕法（上游随时会收紧，
-  且零宽字符会污染路径与工具参数）。
-* **角色范围：system / assistant / tool**。
-  - `user` 是用户真实输入，**绝不篡改**（实测把身份句/指纹句发进 user，上游都不拦截）。
-* **幂等**：改过的文本不再命中任何规则，重复调用零副作用。
-* **可审计**：每次屏蔽/改写都写日志，便于排查「模型怎么突然不认识自己是谁」。
+2026-10-21 曾把全部产品名一律替换为 `###`，当时的推断是「上游扫产品名本身」。
+2026-10-27 又因 DSH 文件引用提示词整句复发，补了 `_REWRITES`。
+2026-12-27 复测证明：裸产品名不拦、tool 不扫，旧方案属于过度净化；
+产品名全屏蔽表现在只作为 fallback。
 """
 import logging
 import re
 
 logger = logging.getLogger("openapi.prompt_sanitizer")
 
-# 扫描角色白名单。
-#
-# ★ tool 必须在内（2026-10-21 补充）：抓到过一条 579 条消息、623 KB 的真实
-#   请求被 400，触发词全在 tool 消息里（抓来的 issue 全文、同步文档里逐字
-#   列出的指纹、grep 源码打印出的官方句）。现象极具迷惑性：**同一通道在干净
-#   工作区正常、在排查过 11128 的工作区必挂**，因为「查这个 bug 的过程本身」
-#   就在往上下文里灌触发词。
-#
-# ★ 不含 user：user 是用户真实输入，不该被网关篡改；实测把身份句发进 user /
-#   工作区文档，上游并不拦截。
-_SCANNED_ROLES = frozenset({"system", "assistant", "tool"})
+# 主路径只扫 system / assistant。2026-12-27 直打上游复测：tool 消息与
+# tool_calls 参数里的黑名单整句均返回 200；user 也一直不扫。
+# fallback 才把 tool 纳入，作为上游规则变化时的兜底。
+_PRIMARY_ROLES = frozenset({"system", "assistant"})
+_FALLBACK_ROLES = frozenset({"system", "assistant", "tool"})
 
-# 屏蔽占位符（master 指定）
+# 兜底占位符（master 指定）
 MASK = "###"
 
 # ---------------------------------------------------------------------------
-# 屏蔽表：(正则, 说明)
-# 顺序敏感 —— 长名在前，避免短名先吃掉长名的一部分（如 Anthropic 先于 Claude）。
-# 全部大小写不敏感（上游校验本身大小写不敏感）。
+# 兜底屏蔽表：(正则, 说明) —— 仅 fallback 模式使用
 #
-# ★ 只列**产品名 / 客户端名**，不列普通英文词：
-#   `agent` / `assistant` / `code` / `cli` 这类通用词一律不屏蔽，
-#   否则会把正常技术文档改得面目全非。
+# ★ 主路径不再用这张表：裸产品名实测不触发（见模块文档）。
+# ★ 顺序敏感 —— 长名在前，避免短名先吃掉长名的一部分（如 Anthropic 先于 Claude）。
+# 全部大小写不敏感（上游校验本身大小写不敏感）。
+# 只列产品名 / 客户端名，不列普通英文词。
 # ---------------------------------------------------------------------------
 _MASKS = [
-    # ---- Claude Code 客户端注入的计费头（实测 400，整行删除）----
-    # ★ 必须排在 Anthropic 规则**之前**：否则 `Anthropic` 先命中，把行改成
-    #   `x-###-billing-header: abc`，整行删除规则就再也匹配不到完整行名了。
-    (re.compile(r"x-anthropic-billing-header\s*:[^\n]*", re.IGNORECASE),
-     "Anthropic 计费头"),
-
     # ---- DSH（DeepSeek Harness）----
-    # 本次事故主凶：`You are an AI agent powered by DeepSeek Harness.`
-    # 实测整个短语换成 ### → 200；只换 DeepSeek 或只换 Harness 也 → 200。
-    # 这里屏蔽**整个短语**（连读），避免留下 "### Harness" 这种半残表述。
     (re.compile(r"DeepSeek\s+Harness", re.IGNORECASE), "DSH 产品名"),
 
     # ---- Claude / Claude Code / Anthropic ----
@@ -120,6 +74,11 @@ _MASKS = [
     (re.compile(r"\bOpenAI\b", re.IGNORECASE), "OpenAI"),
 
     # ---- 其他主流 harness / IDE 客户端 ----
+    # ★ 2026-12-30 实测：TraeCode 是独立黑名单词条（"TraeCode" 不满足
+    #   \bTrae\b 的词边界，之前整句放行导致 WorkBuddy CN 全量 400 code=11128）。
+    #   放在 \bTrae\b 之前，整词替换成 ###，避免留下 "###Code"。
+    (re.compile(r"Trae\s*Code", re.IGNORECASE), "TraeCode"),
+    (re.compile(r"Trae\s*CN\b", re.IGNORECASE), "TraeCN"),
     (re.compile(r"\bTrae\b", re.IGNORECASE), "Trae"),
     (re.compile(r"\bCodeBuddy\b", re.IGNORECASE), "CodeBuddy"),
     (re.compile(r"\bCursor\b", re.IGNORECASE), "Cursor"),
@@ -133,29 +92,57 @@ _MASKS = [
     (re.compile(r"\bWindsurf\b", re.IGNORECASE), "Windsurf"),
     (re.compile(r"\bOpenHands\b", re.IGNORECASE), "OpenHands"),
     (re.compile(r"\bOpenCode\b", re.IGNORECASE), "OpenCode"),
-
-    # ---- 无产品名、但实测必拦的 Claude Code 固定句 ----
-    # 本句不含任何产品名，屏蔽表覆盖不到；实测原句 400，
-    # 整句换成 ### → 200。它只是 Claude Code 提 PR 时的样板提示，
-    # 对模型行为无实质影响，整句屏蔽最省事。
-    (re.compile(r"Main branch\s*\(you will usually use this for PRs\)",
-                re.IGNORECASE),
-     "Claude Code 的 main branch 固定句"),
-
 ]
 
 # ---------------------------------------------------------------------------
-# 整句指纹改写表：(正则, 替换文本, 说明)
+# 整句改写表：(正则, 替换文本, 说明) —— primary 与 fallback 都会先跑
 #
-# 为什么单独一张表：这些句子**整句**进了上游黑名单，但句中不含任何产品名，
-# 上面的 `_MASKS`（一律替换成占位符）会把整段指令抹成 `###`，模型就读不懂了。
-# 所以这里按「保留句意、换同义措辞」处理。
-#
-# ★ 上表实测依据（2026-10-27）：
-#   整句连读 → 400；改任一词/标点/空白 → 200。
-#   因此每条规则只需要把**句子骨架里的一个词**换掉即可失效，不必整段重写。
+# 原则：**只改会触发拦截的整句，保留产品名原样**。
+# 实测（2026-12-27 直打 workbuddy 国内上游）：
+#   You are an AI agent powered by DeepSeek Harness.          → 400
+#   You are an AI agent built on DeepSeek Harness.            → 200
+#   You are interacting with the user through the DeepSeek
+#     Harness Web GUI ...                                     → 400
+#   You are interacting with the user via the DeepSeek
+#     Harness Web GUI ...                                     → 200
+#   You are Claude Code, Anthropic's official CLI for Claude  → 400
+#   You are Claude Code, Anthropic's CLI for Claude           → 200
+#   Main branch (you will usually use this for PRs)           → 400
+#   Main branch (usually used for PRs)                        → 200
+#   DSH 文件引用提示词两句连读                                → 400
+#   @-prefixed ... / Relative paths are resolved ...          → 200
+#   x-anthropic-billing-header: ...                           → 400（整行删除）
 # ---------------------------------------------------------------------------
 _REWRITES = [
+    # Claude Code 注入的计费头（实测 400；整行删除）
+    (re.compile(r"[ \t]*x-anthropic-billing-header\s*:[^\n]*\n?",
+                re.IGNORECASE),
+     "", "Anthropic 计费头（整行删除）"),
+
+    # DSH 身份句：换掉 "powered by"，保留 DeepSeek Harness 产品名
+    (re.compile(r"You are an AI agent powered by (?:the\s+)?Deep\s*Seek\s*Harness",
+                re.IGNORECASE),
+     "You are an AI agent built on DeepSeek Harness",
+     "DSH 身份句"),
+
+    # DSH Web GUI 提示词：换掉 "through"，保留产品名
+    (re.compile(r"You are interacting with the user through\s+the\s+"
+                r"Deep\s*Seek\s*Harness\s+Web\s+GUI", re.IGNORECASE),
+     "You are interacting with the user via the DeepSeek Harness Web GUI",
+     "DSH Web GUI 句"),
+
+    # Claude Code 官方身份句：去掉 "official"，保留 Claude Code / Anthropic / Claude
+    (re.compile(r"You are Claude Code, Anthropic['’]s official CLI for Claude",
+                re.IGNORECASE),
+     "You are Claude Code, Anthropic's CLI for Claude",
+     "Claude Code 官方身份句"),
+
+    # Claude Code 的 main branch 固定句：改括号里的措辞，保留 Main branch
+    (re.compile(r"Main branch \(you will usually use this for PRs\)",
+                re.IGNORECASE),
+     "Main branch (usually used for PRs)",
+     "Claude Code 的 main branch 固定句"),
+
     # DSH dsh-file-reference 的 FILE_REFERENCE_PROMPT（2026-10-27 实锤）
     (re.compile(r"Tokens prefixed with @ are paths the user explicitly referenced\.",
                 re.IGNORECASE),
@@ -183,29 +170,29 @@ def _text_of(content) -> str:
     return ""
 
 
-def _sanitize_text(text: str) -> tuple:
-    """对单段文本跑「整句改写 + 产品名屏蔽」。返回 (新文本, 命中的说明列表)。"""
+def _sanitize_text(text: str, mode: str = "primary") -> tuple:
+    """对单段文本跑整句改写；fallback 模式再追加产品名全屏蔽。"""
+    if mode not in ("primary", "fallback"):
+        raise ValueError(f"unknown sanitize mode: {mode}")
     hits = []
     out = text
-    # 先同义改写整句指纹 —— 必须在产品名屏蔽之前跑，
-    # 否则含产品名的句子会先被替换成 ###，改写规则再也匹配不到原句。
+    # 整句改写两种模式都要跑：primary 靠它保语义，fallback 先消掉已知整句。
     for pattern, repl, label in _REWRITES:
         new, n = pattern.subn(repl, out)
         if n:
             hits.append(f"{label} x{n}")
             out = new
-    for pattern, label in _MASKS:
-        # 计费头整行删除，其余换成 ###
-        repl = "" if "billing" in label else MASK
-        new, n = pattern.subn(repl, out)
-        if n:
-            hits.append(f"{label} x{n}")
-            out = new
+    if mode == "fallback":
+        for pattern, label in _MASKS:
+            new, n = pattern.subn(MASK, out)
+            if n:
+                hits.append(f"兜底:{label} x{n}")
+                out = new
     return out, hits
 
 
 def _set_text(content, new_text: str):
-    """把屏蔽后的文本写回 content，保持原有结构（str / 多模态数组）。"""
+    """把改写后的文本写回 content，保持原有结构（str / 多模态数组）。"""
     if isinstance(content, str):
         return new_text
     if isinstance(content, list):
@@ -228,37 +215,45 @@ def _set_text(content, new_text: str):
     return content
 
 
-def sanitize_messages(messages) -> dict:
-    """就地屏蔽 messages 里的竞品产品名（system / assistant / tool）。
+def sanitize_messages(messages, mode: str = "primary") -> dict:
+    """就地净化 messages。
 
-    返回 {"changed": 命中条数, "hits": [说明...]}；无命中时零副作用。
-    幂等：屏蔽后的文本不再含产品名，重复调用不会二次改写。
+    primary: 只处理 system / assistant，做整句最小改写（保留产品名）；
+    fallback: 额外扫描 tool，并在改写后追加产品名全屏蔽（11128 兜底专用）。
+    返回 {"changed": 命中条数, "hits": [说明...], "mode": mode}。
+    幂等：改写后的文本不再命中规则，重复调用不会二次改写。
     """
+    if mode not in ("primary", "fallback"):
+        raise ValueError(f"unknown sanitize mode: {mode}")
+    roles = _PRIMARY_ROLES if mode == "primary" else _FALLBACK_ROLES
     changed = 0
     all_hits = []
     for msg in messages or []:
         if not isinstance(msg, dict):
             continue
-        if (msg.get("role") or "") not in _SCANNED_ROLES:
+        if (msg.get("role") or "") not in roles:
             continue
         content = msg.get("content")
         text = _text_of(content)
         if not text:
             continue
-        new_text, hits = _sanitize_text(text)
+        new_text, hits = _sanitize_text(text, mode=mode)
         if not hits:
             continue
         msg["content"] = _set_text(content, new_text)
         changed += 1
         all_hits.extend(hits)
     if changed:
-        logger.info("提示词净化: 屏蔽 %d 条消息里的产品名 [%s]",
+        logger.info("提示词净化[%s]: %s %d 条消息 [%s]", mode,
+                    "改写" if mode == "primary" else "兜底屏蔽",
                     changed, "; ".join(all_hits))
-    return {"changed": changed, "hits": all_hits}
+    return {"changed": changed, "hits": all_hits, "mode": mode}
 
 
-def sanitize_body(body: dict) -> dict:
+def sanitize_body(body: dict, mode: str = "primary") -> dict:
     """请求体级入口：只处理 messages，其余字段原样保留。"""
+    if mode not in ("primary", "fallback"):
+        raise ValueError(f"unknown sanitize mode: {mode}")
     if not isinstance(body, dict):
-        return {"changed": 0, "hits": []}
-    return sanitize_messages(body.get("messages"))
+        return {"changed": 0, "hits": [], "mode": mode}
+    return sanitize_messages(body.get("messages"), mode=mode)

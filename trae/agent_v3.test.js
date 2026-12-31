@@ -308,3 +308,64 @@ test('parseSse: 正常读完与提前退出都释放 ReadableStream 锁', async 
   for await (const _ of agentV3.parseSse(body2)) { break; }
   assert.equal(body2.locked, false);
 });
+
+test('parseSessionUsage: 顶层与 data 包装均可解析 credits_by_source 与 token', () => {
+  const top = {
+    user_usage_group_by_session: {
+      credits_by_source: { trae: '0.06320' },
+      extra_info: { input_token: 10, output_token: 2, cache_read_token: 3, cache_write_token: 1 },
+      model_name: 'DeepSeek-V4.1-Flash-1214',
+      user_input_preview: 'hi',
+    },
+  };
+  const s = agentV3.parseSessionUsage(top);
+  assert.equal(s.credits, 0.0632);
+  assert.equal(s.input_token, 10);
+  assert.equal(s.output_token, 2);
+  assert.equal(s.cache_read_token, 3);
+  assert.equal(s.cache_write_token, 1);
+  assert.equal(s.model_name, 'DeepSeek-V4.1-Flash-1214');
+  assert.equal(s.preview, 'hi');
+
+  const wrapped = {
+    data: {
+      code: 0,
+      user_usage_group_by_session: { credits_float: 1.5, extra_info: {} },
+    },
+  };
+  assert.equal(agentV3.parseSessionUsage(wrapped).credits, 1.5);
+
+  // 空信封（上游尚未落账）返回 null，不能用 0 冒充已结算。
+  assert.equal(agentV3.parseSessionUsage({
+    user_usage_group_by_session: { credits_float: 0, extra_info: {} },
+  }), null);
+});
+
+test('waitSessionUsage: 首轮空信封后轮询拿到结算并带正确鉴权/入参', async () => {
+  let calls = 0;
+  const fetchImpl = async (url, opts) => {
+    calls += 1;
+    assert.equal(url, agentV3.V3_ORIGIN + agentV3.USAGE_PATH);
+    assert.equal(opts.method, 'POST');
+    assert.equal(opts.headers.Authorization, 'Cloud-IDE-JWT test-token');
+    assert.deepEqual(JSON.parse(opts.body), { session_id: 'sess-1' });
+    const body = calls === 1
+      ? { user_usage_group_by_session: {} }
+      : { user_usage_group_by_session: {
+          credits_by_source: { trae: '0.5' },
+          extra_info: { input_token: 5, output_token: 1 },
+        } };
+    return { ok: true, text: async () => JSON.stringify(body) };
+  };
+  const u = await agentV3.waitSessionUsage(ACC, 'sess-1', { fetchImpl, delays: [1, 1] });
+  assert.equal(calls, 2);
+  assert.equal(u.credits, 0.5);
+  assert.equal(u.input_token, 5);
+});
+
+test('headers: agent-v3 请求带 X-Helios 与 X-Medusa 准入头', () => {
+  const h = agentV3.headers(ACC, DEVICE, { appId: 'app', brand: 'All Series' },
+    { pin: 'p', at: '1' });
+  assert.match(h['X-Helios'], /^1:[0-9a-f]+:[0-9a-f]+$/);
+  assert.match(h['X-Medusa'], /^m[0-9a-f]+$/);
+});

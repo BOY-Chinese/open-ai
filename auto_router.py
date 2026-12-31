@@ -31,7 +31,7 @@ import os
 import re
 import time
 
-from providers.base import describe_net_exc
+from providers.base import describe_net_exc, stream_with_net_retry
 
 logger = logging.getLogger("openapi.auto")
 
@@ -332,7 +332,10 @@ async def auto_stream(route_provider, providers: dict, body: dict, chain: dict):
         sub["model"] = m
         sub["stream"] = True
 
-        agen = provider.stream(sub)
+        # 2026-12-30: 链内模型也套上「响应前断开自动重试」——
+        # 之前只有直接调用 provider 的路径有，链里 WorkBuddy 偶发
+        # RemoteProtocolError / SSL 抖动会直接判该模型失败甚至整链失败。
+        agen = stream_with_net_retry(m, lambda: provider.stream(sub))
         produced = False
         buffered = []
         try:
@@ -367,12 +370,20 @@ async def auto_stream(route_provider, providers: dict, body: dict, chain: dict):
             errors.append(f"{m}: 超时")
             logger.warning("[auto:%s] 流式模型 %s 超时", chain.get("name"), m)
             if produced:
+                # 已经吐出过内容后再静默 return，客户端只会看到一条没有
+                # finish_reason 的半截流（表现为「断联/回答突然没了」）。
+                yield ("chunk", {"error": {
+                    "message": f"模型 {m} 响应超时（{timeout:.0f}s 无新内容），本轮输出已中断",
+                    "type": "upstream_error"}})
                 return
         except Exception as e:  # noqa: BLE001
             errors.append(f"{m}: {describe_net_exc(e)[:120]}")
             logger.warning("[auto:%s] 流式模型 %s 失败(%s)",
                            chain.get("name"), m, describe_net_exc(e)[:120])
             if produced:
+                yield ("chunk", {"error": {
+                    "message": f"模型 {m} 输出中断: {describe_net_exc(e)[:200]}",
+                    "type": "upstream_error"}})
                 return
         finally:
             try:

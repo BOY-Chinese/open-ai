@@ -36,6 +36,9 @@ import unittest
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(PROJECT_ROOT, 'scripts')
 LOGIN_SCRIPTS = ('login_trae.py', 'login_workbuddy.py', 'login_workbuddy_intl.py')
+# 现代脚本不自己写浏览器降级，统一走 pw_login；这里只校验它们确实用了共享底座。
+PW_LOGIN_SCRIPTS = ('login_qoder.py', 'login_codearts.py',
+                    'login_deveco.py', 'login_joycode.py')
 
 
 def _parse(name):
@@ -109,6 +112,17 @@ class LoginBrowserTest(unittest.TestCase):
                 'ensure_playwright_browsers_path' in src_names | src_calls,
                 f'{name} 未调用 ensure_playwright_browsers_path()：打包态下 Playwright '
                 '认不出 <root>\\ms-playwright，会判定「浏览器未安装」并降级到系统 Edge')
+
+    def test_pw_login_scripts_use_shared_browser_chain(self):
+        for name in PW_LOGIN_SCRIPTS:
+            with open(os.path.join(SCRIPTS, name), encoding='utf-8') as f:
+                src = f.read()
+            self.assertIn('pw_login.ensure_browsers_path', src, name)
+            self.assertIn('pw_login.launch_browser', src, name)
+            self.assertIn('pw_login.first_page', src, name)
+            self.assertEqual(
+                _chromium_launch_calls(_parse(name)), [],
+                f'{name} 不应绕过 pw_login 自己写浏览器启动/降级逻辑')
 
 
 if __name__ == '__main__':

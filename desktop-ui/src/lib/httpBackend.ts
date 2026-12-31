@@ -266,7 +266,9 @@ export const httpBackend = {
             // 按 channel 补参数），CodeArts 走华为云 OAuth2 PKCE。
             : channel === 'QoderCN' || channel === 'QoderIntl' ? 'login_qoder.py'
               : channel === 'CodeArts' ? 'login_codearts.py'
-                : ''
+                : channel === 'Deveco' ? 'login_deveco.py'
+                  : channel === 'JoyCode' ? 'login_joycode.py'
+                  : ''
     const r = await req<{ logOffset?: number }>('/v1/admin/accounts/login', {
       method: 'POST',
       body: { channel, script },

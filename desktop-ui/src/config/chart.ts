@@ -39,6 +39,10 @@ const DARK_SERIES: SeriesColor[] = [
   { key: 'QoderCN', label: 'Qoder CN', color: '#7DD3FC' },
   { key: 'QoderIntl', label: 'Qoder', color: '#2563EB' },
   { key: 'CodeArts', label: 'CodeArts', color: '#F76A73' },
+  /* 2026-12 新增 DevEco（深色底提亮青绿，与 --channel-dv 深色主题同值） */
+  { key: 'Deveco', label: 'DevEco', color: '#14B8A6' },
+  /* 2026-12 新增 JoyCode（深色底浅粉，与 --channel-jc 深色主题同值） */
+  { key: 'JoyCode', label: 'JoyCode', color: '#F9A8D4' },
 ]
 
 /**
@@ -54,6 +58,10 @@ const LIGHT_SERIES: SeriesColor[] = [
   { key: 'QoderCN', label: 'Qoder CN', color: '#0E9CE0' },
   { key: 'QoderIntl', label: 'Qoder', color: '#16336E' },
   { key: 'CodeArts', label: 'CodeArts', color: '#C81E28' },
+  /* 2026-12 新增 DevEco（白底压暗青绿，与 --channel-dv 浅色主题同值） */
+  { key: 'Deveco', label: 'DevEco', color: '#0F766E' },
+  /* 2026-12 新增 JoyCode（白底浅粉，与 --channel-jc 浅色主题同值） */
+  { key: 'JoyCode', label: 'JoyCode', color: '#F472B6' },
 ]
 
 /**

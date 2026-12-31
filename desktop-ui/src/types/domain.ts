@@ -5,8 +5,9 @@
 
 /* ═══════════ 通道 ═══════════ */
 
-/** 七通道：Trae / WorkBuddy / WorkBuddy 国际版 / Loomy（讯飞）
- *          / Qoder CN / Qoder 国际版 / CodeArts（华为云码道）
+/** 九通道：Trae / WorkBuddy / WorkBuddy 国际版 / Loomy（讯飞）
+ *          / Qoder CN / Qoder 国际版 / CodeArts（华为云码道）/ DevEco（华为 CodeGenie）
+ *          / JoyCode（京东）
  *
  * ★ 通道名是前后端的**稳定契约**：必须与 admin_api.CHANNEL_TO_PROVIDER 的键
  *   逐字一致（后端 normalize_channel 也认这些别名）。改名之前先看那张映射表。
@@ -20,6 +21,10 @@ export type Channel =
   | 'QoderCN'
   | 'QoderIntl'
   | 'CodeArts'
+  /* 2026-12 新增：华为 DevEco Code（CodeGenie 内置模型，dv- 前缀） */
+  | 'Deveco'
+  /* 2026-12 新增：京东 JoyCode（彩网关，jc- 前缀） */
+  | 'JoyCode'
 
 /** 筛选用值（含"全部"） */
 export type ChannelFilter = Channel | 'all'
@@ -33,6 +38,10 @@ export const CHANNELS: Channel[] = [
   'QoderCN',
   'QoderIntl',
   'CodeArts',
+  // 2026-12 新增 DevEco Code
+  'Deveco',
+  // 2026-12 新增 JoyCode
+  'JoyCode',
 ]
 
 /** 通道展示配置：色值走 CSS 变量，此处只做语义映射 */
@@ -45,6 +54,8 @@ export const CHANNEL_META: Record<
   QoderCN: { label: 'Qoder CN', token: 'bg-channel-qdc', dot: 'bg-channel-qdc' },
   QoderIntl: { label: 'Qoder', token: 'bg-channel-qd', dot: 'bg-channel-qd' },
   CodeArts: { label: 'CodeArts', token: 'bg-channel-ca', dot: 'bg-channel-ca' },
+  Deveco: { label: 'DevEco', token: 'bg-channel-dv', dot: 'bg-channel-dv' },
+  JoyCode: { label: 'JoyCode', token: 'bg-channel-jc', dot: 'bg-channel-jc' },
   WorkBuddy: { label: 'WorkBuddy', token: 'bg-channel-wb', dot: 'bg-success' },
   WorkBuddy_IE: {
     label: 'WorkBuddy 国际',
@@ -70,6 +81,8 @@ export const CHANNEL_PREFIX: Record<Channel, string> = {
   QoderCN: 'qdc-',
   QoderIntl: 'qd-',
   CodeArts: 'ca-',
+  Deveco: 'dv-',
+  JoyCode: 'jc-',
 }
 
 /**
@@ -301,6 +314,10 @@ export interface DailyUsage {
   QoderCN: number
   QoderIntl: number
   CodeArts: number
+  /* 2026-12 新增 DevEco Code（与 credits_api.PLATFORMS 的 key 逐字一致） */
+  Deveco: number
+  /* 2026-12 新增 JoyCode */
+  JoyCode: number
 }
 
 export interface WeekBundle {

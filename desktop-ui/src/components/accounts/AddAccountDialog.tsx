@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { Plus, X, ShieldCheck, KeyRound, Phone } from 'lucide-react'
+import { Plus, X, ShieldCheck, KeyRound, Phone, TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { channelMeta, type Channel } from '@/types/domain'
 
@@ -30,6 +30,7 @@ interface Option {
   channel: Channel
   kind: LoginKind
   hint: string
+  note?: string
 }
 
 /**
@@ -46,6 +47,13 @@ const OPTIONS: Option[] = [
   { channel: 'QoderCN', kind: 'browser', hint: '浏览器设备授权 qoder.com.cn，登录后自动写回凭据' },
   { channel: 'QoderIntl', kind: 'browser', hint: '浏览器设备授权 qoder.com（国际版）' },
   { channel: 'CodeArts', kind: 'browser', hint: '浏览器登录华为云，OAuth2 授权换取 STS 凭证' },
+  { channel: 'Deveco', kind: 'browser', hint: '浏览器登录华为账号（中国大陆已实名），授权 DevEco Code 内置模型' },
+  {
+    channel: 'JoyCode',
+    kind: 'browser',
+    hint: '浏览器登录京东账号（官方回调自动写入凭据）',
+    note: '新账号需先用官方 JoyCode 客户端对话一次激活模型权限；未激活时调用会报 AI_GRAY_ACCESS_DENIED，网关会暂时跳过该账号。',
+  },
   { channel: 'Loomy', kind: 'phone', hint: '手机号 + 短信验证码（无需命令行）' },
 ]
 
@@ -81,7 +89,7 @@ export function AddAccountDialog({ busy, onClose, onPick }: AddAccountDialogProp
           <div>
             <h2 className="text-base font-medium text-fg">添加账号</h2>
             <p className="mt-0.5 text-xs text-fg-subtle">
-              选择要添加哪个通道的账号，登录助手会在浏览器里完成授权
+              选择要添加哪个通道的账号，登录助手会在浏览器或本机客户端完成授权
             </p>
           </div>
           <button
@@ -125,6 +133,12 @@ export function AddAccountDialog({ busy, onClose, onPick }: AddAccountDialogProp
                   <span className="mt-0.5 block text-xs leading-relaxed text-fg-subtle">
                     {o.hint}
                   </span>
+                  {o.note && (
+                    <span className="mt-1.5 flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2 py-1 text-xs leading-relaxed text-fg-muted">
+                      <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-warning" />
+                      <span>{o.note}</span>
+                    </span>
+                  )}
                 </span>
                 {!loading && <Plus className="mt-1 size-4 shrink-0 text-fg-faint" />}
               </button>

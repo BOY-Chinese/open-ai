@@ -71,6 +71,8 @@ const CHANNEL_DOT_COLOR: Partial<Record<Channel, string>> = {
   QoderCN: 'hsl(var(--channel-qdc))',
   QoderIntl: 'hsl(var(--channel-qd))',
   CodeArts: 'hsl(var(--channel-ca))',
+  Deveco: 'hsl(var(--channel-dv))',
+  JoyCode: 'hsl(var(--channel-jc))',
   WorkBuddy_IE: 'hsl(var(--channel-wbie))',
   WorkBuddy: 'hsl(var(--channel-wb))',
   Trae: 'hsl(var(--fg-subtle))',
@@ -86,6 +88,10 @@ const CHANNEL_DOT_COLOR: Partial<Record<Channel, string>> = {
  */
 function channelOfRouteModel(routeModelId: string): Channel | undefined {
   const low = routeModelId.toLowerCase()
+  // 2026-12 新增 DevEco：dv- 前缀（与后端路由同序）
+  if (low.startsWith('dv-') || low.startsWith('deveco-')) return 'Deveco'
+  // 2026-12 新增 JoyCode：jc- 前缀
+  if (low.startsWith('jc-') || low.startsWith('joycode-')) return 'JoyCode'
   if (low.startsWith('lm-') || low.includes('loomy')) return 'Loomy'
   if (low.startsWith('wbie') || low.startsWith('wbai') || low.includes('intl'))
     return 'WorkBuddy_IE'

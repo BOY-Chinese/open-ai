@@ -316,7 +316,7 @@ export function AccountsPage() {
     <PageShell>
       <PageHeader
         title="账号管理"
-        description="Qoder 国内 / Qoder 国际 / CodeArts / WorkBuddy 系 / Loomy / 七通道统一视图"
+        description="Qoder 国内 / Qoder 国际 / CodeArts / DevEco / JoyCode / WorkBuddy 系 / Loomy / 九通道统一视图"
       />
 
       {/* 工具栏：筛选 + 刷新当前通道 + 重连当前通道 */}
@@ -461,14 +461,16 @@ export function AccountsPage() {
                               <Badge variant="success" dot>
                                 已签到
                               </Badge>
-                            ) : a.channel === 'WorkBuddy_IE' ? (
+                            ) : a.channel === 'WorkBuddy_IE' || a.channel === 'Deveco' || a.channel === 'JoyCode' ? (
                               /* 国际版 (2026-09-18 五期实验判决后):
                                  积分走**网页端活跃**路径 —— 后台每日自动发一条
                                  /console/chat/completions 对话, 由服务端**延迟自动入账**
                                  +30 (Bonus Pack, 约 03:12 前后到账)。当天发完 gain 表也
                                  不会立刻有记录, 所以这里既不能渲染「未签到」(会误导),
-                                 也不能靠刷新去催 (客户端没有主动领取接口) ——
-                                 维持「—」中性渲染, 真实语义交给 tooltip。 */
+                                也不能靠刷新去催 (客户端没有主动领取接口) ——
+                                维持「—」中性渲染, 真实语义交给 tooltip。
+                                DevEco 同理：没有签到/领取动作，额度是登录即得的每日 token 池
+                                （界面按 500 积分 = 5 亿 tokens 折算成积分展示）。 */
                               <span className="inline-flex justify-center text-base text-fg-faint">
                                 —
                               </span>
@@ -482,6 +484,10 @@ export function AccountsPage() {
                             ? `今日已签到成功：入账 ${fmtCredit(sg.amount)} 积分（${sg.kinds.join('、')}）· ${fmtTime(sg.ts)}`
                             : a.channel === 'WorkBuddy_IE'
                               ? 'WorkBuddy 国际版积分由后台自动入账，无法通过刷新主动获取'
+                              : a.channel === 'Deveco'
+                                ? 'DevEco 无需签到：每日 token 额度登录即得（按 500 积分 = 5 亿 tokens 折算显示），自然日 00:00 重置'
+                              : a.channel === 'JoyCode'
+                                ? 'JoyCode 无需签到：额度是账号套餐积分，可在「当前积分」列查看'
                               : a.channel === 'Loomy'
                                 ? '今日尚未领取每日登录积分；后台每日自动领取，可稍后刷新查看'
                                 : `今日尚未签到成功${signin.day ? `（统计日 ${signin.day}）` : ''}；后台每日自动签到，可稍后刷新查看`}
@@ -509,7 +515,14 @@ export function AccountsPage() {
                         </TooltipContent>
                       </Tooltip>
                     ) : (
-                      <span className="flex items-baseline gap-2 tabular">
+                      <span
+                        className="flex items-baseline gap-2 tabular"
+                        title={
+                          a.channel === 'Deveco'
+                            ? '每日 token 额度按「500 积分 = 5 亿 tokens」折算显示'
+                            : undefined
+                        }
+                      >
                         <span className="text-base font-medium text-fg">
                           {fmtCredit(a.credits + a.workCredits)}
                         </span>
@@ -549,7 +562,7 @@ export function AccountsPage() {
           variant="outline"
           onClick={() => setAddDialog(true)}
           disabled={busy !== null}
-          title="选择要添加账号的通道（Qoder CN / Qoder / CodeArts / WorkBuddy / ###/ Loomy）"
+          title="选择要添加账号的通道（Qoder CN / Qoder / CodeArts / DevEco / JoyCode / WorkBuddy / Trae/ Loomy）"
         >
           <Plus />
           添加账号

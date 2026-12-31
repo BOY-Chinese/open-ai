@@ -78,6 +78,8 @@
     --channel-qdc: 199 88% 47%;   /* #0E9CE0 浅蓝（Qoder CN）*/
     --channel-qd: 220 67% 26%;    /* #16336E 深蓝（Qoder 国际）*/
     --channel-ca: 356 78% 44%;    /* #C81E28  4.6:1 红（华为 CodeArts）*/
+    --channel-dv: 175 77% 26%;     /* #0F766E  青绿（华为 DevEco Code）*/
+    --channel-jc: 330 81% 60%;     /* #F472B6 浅粉（JoyCode）*/
 
     /* 图表专用：Trae 系列。深色主题用 #71717A，浅色主题下同值仍达 4.8:1，可复用 */
     --chart-trea: 220 9% 46%;
@@ -151,6 +153,8 @@
     --channel-qdc: 199 95% 74%;   /* #7DD3FC 浅蓝 */
     --channel-qd: 221 83% 53%;    /* #2563EB 深蓝 */
     --channel-ca: 356 92% 68%;    /* #F76A73 亮红 */
+    --channel-dv: 173 80% 40%;     /* #14B8A6 亮青绿（DevEco Code）*/
+    --channel-jc: 327 87% 81%;     /* #F9A8D4 浅粉（JoyCode）*/
 
     /* 图表专用：Trae 系列。
        需求指定 #1A1A1A，但在同色卡片底上对比度 1:1 完全不可见，

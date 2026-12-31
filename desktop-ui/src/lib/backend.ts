@@ -219,6 +219,10 @@ let MOCK_CHAINS: AutoChain[] = [
     QoderCN: ['qdc-gmodel', 'qdc-dmodel'],
     QoderIntl: ['qd-qmodel_38max', 'qd-kmodel_latest'],
     CodeArts: ['ca-GLM-5.2', 'ca-deepseek-v4-flash-0731'],
+    // 2026-12 新增 DevEco Code（演示数据）
+    Deveco: ['dv-DeepSeek-V4.1-Flash-1017'],
+    // 2026-12 新增 JoyCode（演示数据）
+    JoyCode: ['jc-DeepSeek-V4.1-Flash-1017-agent'],
   }
   const accounts: Record<Channel, string[]> = {
     Trae: ['trae_3937', 'trae_2857'],
@@ -228,6 +232,8 @@ let MOCK_CHAINS: AutoChain[] = [
     QoderCN: ['qoder_cn_demo'],
     QoderIntl: ['qoder_intl_demo'],
     CodeArts: ['codearts_demo'],
+    Deveco: ['deveco_demo'],
+    JoyCode: ['joycode_demo'],
   }
   for (let d = 0; d < 9; d++) {
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - d)
@@ -239,6 +245,8 @@ let MOCK_CHAINS: AutoChain[] = [
       'QoderCN',
       'QoderIntl',
       'CodeArts',
+      'Deveco',
+      'JoyCode',
     ] as Channel[]) {
       // Loomy 不造演示流水（主机同款账号/模型数据不进演示包），行数恒 0
       const count = ch === 'WorkBuddy_IE' ? 2 : ch === 'Loomy' ? 0 : 4 + (d % 3)
@@ -352,6 +360,8 @@ function buildWeek(offset: number, channel: ChannelFilter = 'all'): WeekBundle {
       QoderCN: isFuture ? 0 : Number((seed * 1.1 + 18).toFixed(1)),
       QoderIntl: isFuture ? 0 : Number((seed * 0.9 + 12).toFixed(1)),
       CodeArts: isFuture ? 0 : Number((seed * 1.4 + 24).toFixed(1)),
+      Deveco: isFuture ? 0 : Number((seed * 1.1 + 16).toFixed(1)),
+      JoyCode: isFuture ? 0 : Number((seed * 0.8 + 10).toFixed(1)),
     }
     // 通道筛选：非选中通道归零，选中通道（或 all）保留
     const pick = (ch: Channel) => (channel === 'all' || channel === ch ? raw[ch] : 0)
@@ -362,7 +372,9 @@ function buildWeek(offset: number, channel: ChannelFilter = 'all'): WeekBundle {
     const qdc = pick('QoderCN')
     const qd = pick('QoderIntl')
     const ca = pick('CodeArts')
-    used += trae + wb + wbie + loomy + qdc + qd + ca
+    const dv = pick('Deveco')
+    const jc = pick('JoyCode')
+    used += trae + wb + wbie + loomy + qdc + qd + ca + dv + jc
     gained += isFuture ? 0 : seed * 2.2 + 120
     daily.push({
       day: key,
@@ -373,6 +385,8 @@ function buildWeek(offset: number, channel: ChannelFilter = 'all'): WeekBundle {
       QoderCN: qdc,
       QoderIntl: qd,
       CodeArts: ca,
+      Deveco: dv,
+      JoyCode: jc,
     })
   }
 
@@ -382,13 +396,15 @@ function buildWeek(offset: number, channel: ChannelFilter = 'all'): WeekBundle {
     all: 1,
     // 2026-10：新增三通道后原三家份额相应下调，总和仍为 1（否则切通道时
     // 各份额之和 >1，看板「获取积分」会凭空放大）
-    Trae: 0.46,
+    Trae: 0.45,
     WorkBuddy: 0.28,
     WorkBuddy_IE: 0.14,
     Loomy: 0,
     QoderCN: 0.05,
     QoderIntl: 0.04,
     CodeArts: 0.03,
+    Deveco: 0.02,
+    JoyCode: 0.01,
   }
 
   const last = new Date(monday)
@@ -449,6 +465,8 @@ function makeMockAccount(channel: Channel): Account {
     QoderCN: `Qoder CN(u${Math.floor(Math.random() * 9e5 + 1e5)})`,
     QoderIntl: `Qoder(u${Math.floor(Math.random() * 9e5 + 1e5)})`,
     CodeArts: `CodeArts(user-${Math.floor(Math.random() * 9000 + 1000)})`,
+    Deveco: `DevEco(${Math.floor(Math.random() * 9e5 + 1e5)})`,
+    JoyCode: `JoyCode(${Math.floor(Math.random() * 9e5 + 1e5)})`,
   }
   return {
     id: uid('acc'),
@@ -593,12 +611,16 @@ export const mockBackend = {
           : channel === 'WorkBuddy_IE' ? 'login_workbuddy_intl.py'
             : channel === 'QoderCN' || channel === 'QoderIntl' ? 'login_qoder.py'
               : channel === 'CodeArts' ? 'login_codearts.py'
-                : channel === 'Loomy' ? 'loomy_client.py'
+                : channel === 'Deveco' ? 'login_deveco.py'
+                  : channel === 'JoyCode' ? 'login_joycode.py'
+                  : channel === 'Loomy' ? 'loomy_client.py'
             : 'login_workbuddy_intl.py'
     const host =
       channel === 'Trae' ? 'www.trae.cn'
         : channel === 'WorkBuddy' ? 'copilot.tencent.com'
           : channel === 'Loomy' ? 'loomyad.xunfei.cn'
+            : channel === 'Deveco' ? 'cn.devecostudio.huawei.com'
+            : channel === 'JoyCode' ? 'joycode.jd.com'
             : 'www.workbuddy.ai'
 
     await sleep(LATENCY * 2)
@@ -925,7 +947,7 @@ export const mockBackend = {
    */
   async reloadProviders(): Promise<string[]> {
     await sleep(LATENCY)
-    return ['workbuddy', 'workbuddy-intl', 'loomy', 'qoder-cn', 'qoder-intl', 'codearts']
+    return ['workbuddy', 'workbuddy-intl', 'loomy', 'qoder-cn', 'qoder-intl', 'codearts', 'deveco', 'joycode']
   },
 
   async getVersion(): Promise<{ current: string; latest?: string; repo?: string }> {

@@ -55,6 +55,8 @@ export default {
           qdc: 'hsl(var(--channel-qdc))',
           qd: 'hsl(var(--channel-qd))',
           ca: 'hsl(var(--channel-ca))',
+          dv: 'hsl(var(--channel-dv))',
+          jc: 'hsl(var(--channel-jc))',
         },
         /* 模态遮罩：深浅两套主题下浓度不同，故走令牌而非 bg-black/60 */
         overlay: 'hsl(var(--overlay))',

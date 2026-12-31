@@ -32,6 +32,9 @@ INCLUDE = [
                              #   代码引用脱节」, 规律: 新增顶层 .py 必须进白名单。
     'version.py',
     'requirements.txt', 'README.md', 'MEMORY.md', '.gitignore',
+    # 许可证: dev 版分发的是**完整源码**, 仓库 README 指向 LICENSE(MITNC-NC-1.0),
+    # 不随包分发就会出现「装完的用户看不到许可证原文」。
+    'LICENSE',
     'start.bat', 'start_hidden.ps1', 'open-ai-autostart.bat',
     'providers', 'scripts', 'trae', 'pic',
     'desktop-ui',  # ★ 前端源码整包: 没有它用户改不了界面 (改完用包内

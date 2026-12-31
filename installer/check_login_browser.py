@@ -33,6 +33,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SCRIPTS = os.path.join(ROOT, 'scripts')
 LOGIN_SCRIPTS = ('login_trae.py', 'login_workbuddy.py', 'login_workbuddy_intl.py')
+# 现代脚本（v4.x 起）不自己写浏览器降级，统一走 scripts/pw_login.py 共享底座。
+# 本仓只校验它们确实调用了共享底座，避免又出现「自带一套 channel 写死」的分支。
+PW_LOGIN_SCRIPTS = ('login_qoder.py', 'login_codearts.py',
+                    'login_deveco.py', 'login_joycode.py')
 
 
 def _fallback_order(tree):
@@ -100,6 +104,27 @@ def main():
             continue
         scanned += 1
         violations.extend(check_file(path))
+
+    for name in PW_LOGIN_SCRIPTS:
+        path = os.path.join(SCRIPTS, name)
+        if not os.path.isfile(path):
+            violations.append('%s 不存在（登录助手缺失, 添加账号会 501）' % name)
+            continue
+        scanned += 1
+        try:
+            with open(path, encoding='utf-8') as f:
+                src = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            violations.append('%s 读取失败: %s' % (name, e))
+            continue
+        for need in ('pw_login.ensure_browsers_path', 'pw_login.launch_browser',
+                     'pw_login.first_page'):
+            if need not in src:
+                violations.append('%s: 未调用 %s() —— 现代登录脚本必须复用 pw_login 共享底座'
+                                  % (name, need))
+        if _launch_calls(ast.parse(src, filename=path)):
+            violations.append('%s: 自写 p.chromium.launch* —— 必须走 pw_login.launch_browser 降级链'
+                              % name)
 
     print('[check_login_browser] scanned %d login scripts' % scanned)
     if violations:

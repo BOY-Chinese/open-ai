@@ -129,6 +129,13 @@ REQUIRED_ENTRIES = [
     'scripts/login_codearts.py',
     'scripts/pw_login.py',
     'scripts/umid_fetch.py',         # 排障用：UMID 身份探测/自检/安装
+    # ★ v4.2（2026-12）新增两通道 —— 同样整目录已在包内，登记是为了让
+    #   「清单与代码引用脱节」在构建期暴露（provider 按需 import、
+    #   task_main 按文件名路由，漏打只会在用户点击「添加账号」时才炸）。
+    'providers/deveco.py',           # 华为 DevEco Code（dv-*）
+    'providers/joycode.py',          # 京东 JoyCode（jc-*）
+    'scripts/login_deveco.py',
+    'scripts/login_joycode.py',
 ]
 
 

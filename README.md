@@ -5,15 +5,48 @@
 统一调用；并附带一个桌面管理端（Tauri 2 + React 18），负责账号、模型、路由链、密钥、积分与日志的可视化管理。
 
 - 单端口网关：`http://127.0.0.1:8000`（可配置），Bearer 鉴权
-- 四个通道：**WorkBuddy（腾讯）**、**WorkBuddy 国际版**、**Trae（字节）**、**Loomy（讯飞）**
+- 九个通道：**WorkBuddy（腾讯）**、**WorkBuddy 国际版**、**Trae（字节）**、**Loomy（讯飞）**、
+  **Qoder CN / Qoder 国际版**、**CodeArts（华为云）**、**DevEco Code（华为 CodeGenie）**、**JoyCode（京东）**
 - 多条自定义 **Auto 路由链**：把真实模型串成虚拟模型，按序故障转移
 - 桌面端 + 管理面 REST：账号「真状态」、模型列表与倍率、API 密钥、积分看板、操作日志、一键更新
 
-> 当前版本 **v4.1.1**（`version.py` 单源定义 `APP_VERSION` / `UPDATE_CHANNEL`）。
+> 当前版本 **v4.2.0**（`version.py` 单源定义 `APP_VERSION` / `UPDATE_CHANNEL`）。
 > dev（开源/开发者版）与 portable（普通用户版）两个通道**功能完全一致**，区别只在交付形态
 > （前者装源码、需自备 Python 3.10+；后者装冻结 exe + 内嵌运行时）。
 
 ---
+
+## v4.2.0 更新内容（2026-12）
+
+本次把本机端 `local-v4.2.0` 的 A–N 十四个改动同步到发布仓，重点是**两个新通道**、**Trae 传输层换代**
+与**网络/流式稳定性**：
+
+- **新增 DevEco Code 通道（`dv-*`，华为 CodeGenie MaaS）**：纯 HTTP 反代，不改 DevEco CLI 任何文件；
+  动态模型目录（黑名单过滤 + 6h 磁盘缓存）、JWT→accessToken 跨进程锁自动续期、流式/非流式聚合、
+  工具调用、`thinking` / `reasoning_effort`、会话复用与限流归因；登录助手支持浏览器华为账号 OAuth
+  与 `--import-local`（只读解包本机 CLI 凭据，需 `cryptography`）。
+  展示口径统一折成**积分：500 积分 = 5 亿 tokens**（1 积分 = 100 万 tokens），库内仍存原始 token 增量。
+- **新增 JoyCode 通道（`jc-*`，京东 JoyCoder）**：彩网关 HMAC-SHA256 签名 + `ptKey` 头 + 完整桌面身份元数据；
+  浏览器登录（官方登录页 + 本地回环回调，**不再读取本机 `~/.joycode/auth.json`**），登录后自动调
+  `points_grant` 发放免费团队套餐；会话/轮次 ID 用官方同款 UUIDv7，灰拒账号级冷却并自动换号；
+  `429` / 灰拒 / 瞬时 400 三档独立重试预算（指数退避、已吐内容不重试）。
+- **Trae 迁移 agent-v5**：改走 `/api/agent/v5/generate` 明文 JSON 传输层（lite 原生工具 + 16 占位槽、
+  emu 文本协议、1MiB 预算压缩/分段、`context_id` + `history_id_list` 服务端历史续轮），修复 4011/U002 断连；
+  保留工具输出审查脱敏重试与 v5/v3 轮次结算入积分流水。
+- **WorkBuddy 稳定性**：`6004` / `429` 配额冷却 + 免费模型额度用尽回退付费变体（`hy4.1-flash-paid`、
+  `deepseek-v4.1-flash-sg`）+ 自动换号；提示词净化下沉到 workbuddy provider（只扫 system/assistant，
+  整句最小改写），仅在上游 `400 code=11128` 时用全屏蔽表兜底重试一次。
+- **长任务不再「断联」**：SSE 空闲补 `: keep-alive` 注释行；网关统计在途流，`stop` / `restart` 先等排空
+  （上限可配 `OPENAI_STOP_DRAIN_SECONDS` / `OPENAI_SHUTDOWN_DRAIN_SECONDS`）；链内模型也套用
+  「响应前断开自动重试」，流中断会明确回报错误而不是静默半截。
+- **忽略失效的环境变量代理**：Windows 用户环境变量残留 `HTTP(S)_PROXY=127.0.0.1:7897`（Clash 已退出）时，
+  积分/倍率/签到/采集/登录请求曾全部 `WinError 10061`，界面表现为「当前积分全 `—`」「倍率不显示」。
+  现在进程入口统一清代理并 `NO_PROXY=*` 强制直连（`app_paths.ensure_direct_connect()`），
+  仅 `OPENAI_USE_ENV_PROXY=1` 保留环境变量代理；不改系统环境、不动 Clash。
+- 版本号 `dev-v4.2.0`；`requirements.txt` 新增 `cryptography>=42`（DevEco `--import-local` 解本机凭据用，
+  安装包内已附离线轮子）。
+
+> 详细清单、验证记录与回滚方式见 `open-ai三端同步文件夹/v4.2同步.md`（改动 A–N）+ MEMORY.md。
 
 ## v4.1.1 更新内容（2026-12）
 
@@ -178,6 +211,11 @@ Claude Code 频繁出现流格式错误，且**越用越频繁**，上游提示�
 | WorkBuddy 国际版 | `wbie-`（兼容旧 `wbai-`） | www.workbuddy.ai | 网页端 Cloud Agent 拿每日活跃积分 |
 | Trae | `tr-` | TRAE 内嵌 Node 后端（TTNet 签名，:18787） | Work 积分通道，DeepSeek-V4 系列 |
 | Loomy | `lm-` | loomyad.xunfei.cn | 讯飞办公助手，静态 apiKey |
+| Qoder CN | `qdc-` | qoder.com.cn（COSY 签名） | 国内版，每日签到 + 设备级资格兜底 |
+| Qoder 国际版 | `qd-` | qoder.com（COSY 签名） | 国际版，签到与余额同源 |
+| CodeArts | `ca-` | 华为云 CodeArts Agent（AK/SK 签名） | STS 临时凭据，积分走 `statistics/plugin` |
+| DevEco Code | `dv-` | cn.devecostudio.huawei.com（CodeGenie MaaS） | 华为账号（需大陆实名），每日 token 池按 500 积分 = 5 亿 tokens 展示 |
+| JoyCode | `jc-` | joycode-api.jd.com（彩网关 HMAC 签名） | 京东账号，套餐积分；新号需先用官方客户端对话激活 |
 
 ### 2. 网关能力
 
@@ -261,6 +299,11 @@ lm-* / *loomy*        → loomy
 tr-* / *trae*         → trae
 wbie* / wbai* / *intl* → workbuddy-intl
 wb-* / *workbuddy*    → workbuddy
+qdc-* / *qoder*（国内） → qoder_cn
+qd-*                  → qoder_intl
+ca-* / codearts-*     → codearts
+dv-* / deveco-*       → deveco
+jc-* / joycode-*      → joycode
 其他                   → 第一个注册的 provider
 ```
 
@@ -413,11 +456,16 @@ open-ai/
   "host": "0.0.0.0",
   "port": 8000,
   "max_req_per_min": 0,
-  "providers": {                 // 四通道账号与开关（账号由界面登录后写入）
+  "providers": {                 // 各通道账号与开关（账号由界面登录后写入）
     "workbuddy":       { "accounts": [ /* accessToken 等 */ ] },
     "trae":            { "device_id": "...", "use_work_credits": true, "models": { ... } },
     "workbuddy-intl":  { "accounts": [ /* cookie 等 */ ] },
-    "loomy":           { "accounts": [ /* 讯飞 session */ ] }
+    "loomy":           { "accounts": [ /* 讯飞 session */ ] },
+    "qoder_cn":        { "accounts": [ /* accessToken / refreshToken */ ] },
+    "qoder_intl":      { "accounts": [ /* 同上 */ ] },
+    "codearts":        { "accounts": [ /* credentials.accessKeyId 等 */ ] },
+    "deveco":          { "accounts": [ /* jwtToken / accessToken */ ] },
+    "joycode":         { "accounts": [ /* ptKey / tenant / installationId */ ] }
   },
   "auto_chain": {                // Auto 路由链（界面维护）
     "chains": [

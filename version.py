@@ -58,7 +58,11 @@ GUI「设置」页显示该版本号, 「一键更新」据此与 GitHub 最新 
 #     三通道消耗入流水库 / 周视图补柱子 / RESOURCE_LIMIT 等待拉长到约 160 秒
 #   * 追加（2026-10-27）Q：workbuddy 400/11128 复发 —— 整句提示词同义改写 +
 #     被拒请求体落盘 + 子进程 stdio 编码钉 UTF-8
-APP_VERSION = 'dev-v4.1.1'
+# v4.1.1 (2026-12): Trae 通道 4011/403/401 与 agent-v3 回退修复（见 v4.1.1同步.md）
+# v4.2.0 (2026-12): 新增 DevEco Code（dv-*）与 JoyCode（jc-*）通道；
+#   Trae 迁移 agent-v5 明文传输层（1MiB 分段 / lite 工具 / 历史续轮）；
+#   WorkBuddy 配额回退与 11128 兜底；SSE 保活与优雅排空；忽略失效环境变量代理。
+APP_VERSION = 'dev-v4.2.0'
 
 # 更新通道标识 (UPDATE_CHANNEL): 当前构建版本的更新通道, 决定「一键更新」在
 # GitHub Release Assets 中精确匹配文件名含该关键词的安装包。dev 通道匹配

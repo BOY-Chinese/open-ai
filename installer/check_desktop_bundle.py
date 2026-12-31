@@ -129,7 +129,13 @@ CLEAN_BUNDLES = ['index-DcXtEmiT.js', 'index-BusDnuvG.js', 'index-3q5GVwtK.js',
                   #   产物 837.90 kB, CSS 为 index-D5yQ5E3E.css (七通道品牌色)。
                   #   已按本仓 sanitize_check.py 扫描产物: 0 命中真实凭据。
                   #   ★ dev / portable 两仓同一源码产出, bundle 名相同。
-                  'index-BoxG0D-B.js']
+                  'index-BoxG0D-B.js',
+                  # v4.2.0 (2026-12): 九通道（新增 DevEco dv- / JoyCode jc- 品牌色、
+                  #   账号页签到列与积分提示、AddAccountDialog 的 DevEco/JoyCode
+                  #   选项与「新号需先用官方客户端激活」提示）。
+                  #   产物 839.91 kB, CSS 为 index-VygSDnd8.css。已剔除 master
+                  #   个人定制的「启动dsh」按钮（本仓源码无该定制段）。
+                  'index-DqBUXeER.js']
 
 # 可选加强: 本机若放了「已知真实值」清单 (不入库, 见 sanitize_check.py),
 # 顺带在 exe 里搜一遍。前端资源是压缩存放的, 明文搜不到 bundle 里的密钥;
